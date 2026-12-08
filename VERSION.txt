@@ -1,0 +1,1 @@
+V11.7 (2026-12-08 04:37) - fix(v11.7): zalatanie 8 uwag Podwojnego Audytu 500 (zero popupu Xcode, CFR 30fps w pigulkach, ?v=1 regex, ochrona tokenu)

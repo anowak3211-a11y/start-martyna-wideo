@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.pyc
+.env*
+.martyna_env
+.modal.toml
+*.pem
+*.key
+_vo_cache/
+00_ORYGINALY/
+01_ROBOCZE/
+_ODLOZONE/
+_archiwum/
+assets/wzory_przed_i_po/*.mp4
