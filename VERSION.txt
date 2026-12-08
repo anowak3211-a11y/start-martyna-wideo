@@ -1,0 +1,1 @@
+V11.7 (2026-12-08) - Sekcja 0 + Podwojny Audyt 500 + Auto-Update z GitHuba (1-klik)
