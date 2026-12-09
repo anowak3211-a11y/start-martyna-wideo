@@ -39,6 +39,13 @@ Jako AI korzystaj bezpośrednio z gotowych narzędzi w `tools/`:
 - **Lektor ElevenLabs V10.13 (w Antigravity Gemini):** `~/.martyna_ai_venv/bin/python tools/generate_vo_elevenlabs.py --text-file skrypt_tts.txt --out vo.wav --lang pl --voice-id ATDYKq0ifCwKb9Q3kY4J`
 - **Czyszczenie trudnych napisów na Modal GPU L4 (w Claude, kaganiec `$1.50`):** `~/.martyna_ai_venv/bin/python tools/clean_subtitles_modal_l4.py --in-mp4 orig.mp4 --out-mp4 clean.mp4 --max-usd 1.50`
 - **Nakładanie naszych pigułek napisów V11.6 bez mrugania (w Claude):** `~/.martyna_ai_venv/bin/python tools/render_pills_v116.py --in-mp4 clean.mp4 --captions-json caps.json --out-mp4 out.mp4`
+- **Szekspir Studio 50/50 (Pobranie Zasad i Uwag PRZED montażem + Wrzutka Podglądu 50/50 PO montażu):**
+  1. Jednorazowe podpięcie Twojego osobistego klucza z `https://szekspir.vercel.app/review`:
+     `~/.martyna_ai_venv/bin/python tools/szekspir_review_cli.py configure --url https://szekspir.vercel.app --token szk_cli_...`
+  2. **PRZED każdym montażem lub poprawką (OBOWIĄZKOWO):** pobierz aktualny Wieczysty Mózg Zasad AI + pinezki i zatwierdzenia dla paczki:
+     `~/.martyna_ai_venv/bin/python tools/szekspir_review_cli.py pull <folder_paczki>`
+  3. **PO przejściu `qa_verify_mp4.py`:** jednym poleceniem wyślij gotową paczkę prosto do Twojego prywatnego widoku `Szekspir Studio 50/50` (widzisz w nim tylko swoje paczki, a Jakub może od razu zostawić pinezki lub zatwierdzić filmy jednym kliknięciem):
+     `~/.martyna_ai_venv/bin/python tools/szekspir_review_cli.py push <folder_paczki>`
 
 ---
 
