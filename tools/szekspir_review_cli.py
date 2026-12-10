@@ -21,8 +21,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -769,31 +771,87 @@ def cmd_push(args: argparse.Namespace) -> int:
 
     # Sprawdz zatwierdzone kody (zablokowanych SHA-256 nigdy nie blokujemy ponownie)
     approved_shas: Dict[str, str] = {}
-    local_dec = folder / "review_decisions.json"
-    if local_dec.is_file():
-        try:
-            dec_obj = json.loads(local_dec.read_text(encoding="utf-8"))
-            for c_k, d_v in (dec_obj.get("items") or {}).items():
-                if isinstance(d_v, dict) and d_v.get("status") == "approved" and d_v.get("approvedSha256"):
-                    approved_shas[c_k] = str(d_v["approvedSha256"])
-        except Exception:
-            pass
+    for dec_cand in (folder / ".szekspir_cloud_decisions.json", folder / "review_decisions.json"):
+        if dec_cand.is_file():
+            try:
+                dec_obj = json.loads(dec_cand.read_text(encoding="utf-8"))
+                for c_k, d_v in (dec_obj.get("items") or {}).items():
+                    if isinstance(d_v, dict) and d_v.get("status") == "approved" and d_v.get("approvedSha256"):
+                        approved_shas.setdefault(c_k, str(d_v["approvedSha256"]))
+            except Exception:
+                pass
+
+    # Atomowy snapshot do /tmp/szekspir_push_snap, zeby zaden równolegly proces nie podmienil MP4 w trakcie oceny Sedziow!
+    snap_root = Path("/tmp/szekspir_push_snap") / f"{slug}_{os.getpid()}"
+    snap_root.mkdir(parents=True, exist_ok=True)
+    snap_paths: Dict[str, Path] = {}
+    for it in discovered:
+        sp = snap_root / f"{it['code']}_{it['sha256'][:16]}.mp4"
+        shutil.copy2(it["rip_path"], sp)
+        if sha256_file(sp) != it["sha256"]:
+            shutil.rmtree(snap_root, ignore_errors=True)
+            sys.stderr.write(f"[BLAD WYSCIGU PLIKU (EXIT 2)] Plik {it['rip_path']} zmienil sie w trakcie kopiowania! Zatrzymaj render i ponow push.\n")
+            return 2
+        snap_paths[it["code"]] = sp
 
     skip_vqa = bool(getattr(args, "skip_visual_qa", False))
     allow_qa_warn = bool(getattr(args, "allow_qa_warn", False))
+    auto_fix_enabled = bool(getattr(args, "auto_fix", False)) or (
+        not bool(getattr(args, "no_auto_fix", False))
+        and not os.environ.get("CLAUDECODE")
+        and not os.environ.get("AGY_WORKER_JOB_TAG")
+    )
     visual_qa_by_code: Dict[str, Dict[str, Any]] = {}
-
-    if not skip_vqa:
+    gate_cache_file = CONFIG_FILE.parent / "gate_pass_cache.json"
+    gate_cache: Dict[str, float] = {}
+    if gate_cache_file.is_file():
         try:
-            here_dir = str(Path(__file__).resolve().parent)
-            if here_dir not in sys.path:
-                sys.path.insert(0, here_dir)
-            import visual_qa_judge as vqa  # type: ignore
-        except Exception as imp_err:
-            vqa = None  # type: ignore
-            sys.stderr.write(f"[WARN] Nie udalo sie zaladowac visual_qa_judge.py: {imp_err}\n")
+            gate_cache = json.loads(gate_cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            gate_cache = {}
 
-        if vqa is not None:
+    def _verify_single_mp4_gate(code_k: str, mp4_snap: Path, sha_k: str) -> Optional[str]:
+        """Sprawdza pojedynczy MP4 przez `post_worker_gate.py --check-only` (cache po SHA-256), o ile bramka istnieje lokalnie."""
+        if sha_k in gate_cache:
+            return None
+        gate_py = Path("/Users/jakubcabanowski/Projects/video-worker/post_worker_gate.py")
+        venv_py = Path("/Users/jakubcabanowski/.venvs/video-edit/bin/python")
+        if not gate_py.is_file() or not venv_py.is_file():
+            return None
+        iso_dir = Path(tempfile.mkdtemp(prefix=f"szk_gate_{code_k}_"))
+        try:
+            shutil.copy2(mp4_snap, iso_dir / f"{code_k}.mp4")
+            proc = subprocess.run(
+                [str(venv_py), str(gate_py), "--check-only", str(iso_dir)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                tail = _clean(((proc.stderr or "") + "\n" + (proc.stdout or ""))[-600:])
+                return f"Bramka post_worker_gate.py odrzucila {code_k} (exit {proc.returncode}): {tail}"
+            gate_cache[sha_k] = time.time()
+            try:
+                gate_cache_file.write_text(json.dumps(gate_cache, indent=2) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+            return None
+        except Exception as ge:
+            return f"Blad wykonania post_worker_gate.py dla {code_k}: {ge}"
+        finally:
+            shutil.rmtree(iso_dir, ignore_errors=True)
+
+    try:
+        if not skip_vqa:
+            try:
+                here_dir = str(Path(__file__).resolve().parent)
+                if here_dir not in sys.path:
+                    sys.path.insert(0, here_dir)
+                import visual_qa_judge as vqa  # type: ignore
+            except Exception as imp_err:
+                sys.stderr.write(f"[BLAD KRYTYCZNY (EXIT 2)] Nie udalo sie zaladowac visual_qa_judge.py: {imp_err}\n")
+                return 2
+
             to_judge = [
                 it
                 for it in discovered
@@ -805,7 +863,6 @@ def cmd_push(args: argparse.Namespace) -> int:
             for it in to_judge:
                 code = it["code"]
                 sha = it["sha256"]
-                attempt_key = f"{slug}:{code}"
                 if approved_shas.get(code) == sha:
                     visual_qa_by_code[code] = {
                         "status": "pass",
@@ -816,29 +873,85 @@ def cmd_push(args: argparse.Namespace) -> int:
                     }
                     continue
 
-                print(f"  [4 SEDZIOW OBRAZU 50/50] Sprawdzam {code} (1.Rytm Zdan | 2.B-rolle | 3.Napisy/Plamy | 4.Styl/Kraj, $0.00 API)...", flush=True)
-                tl = it.get("timeline") or {}
-                rep = vqa.judge_video_50_50(
-                    code=code,
-                    rip_mp4=it["rip_path"],
-                    orig_mp4=it["orig_path"],
-                    market=market,
-                    product_type=prod_type,
-                    brand=brand,
-                    knots=it.get("knots"),
-                    shots=tl.get("shots"),
-                    pills=tl.get("pills"),
-                    vo_segments=tl.get("voSegments"),
-                    extra_rules_lines=live_rules,
-                )
+                # 1. Twardy wymog przejscia post_worker_gate.py dla tego dokladnego SHA-256
+                gate_err = _verify_single_mp4_gate(code, snap_paths[code], sha)
+                if gate_err and not allow_qa_warn:
+                    blocked_failures.append(
+                        (
+                            code,
+                            {
+                                "status": "fail",
+                                "summary": "Zablokowano przez twarda bramke post_worker_gate.py",
+                                "sheetPath": "(brak - zatrzymano na bramce matematycznej/OCR/audio)",
+                                "workers": [{"id": "post_worker_gate", "label": "0. Bramka post_worker_gate.py", "status": "fail", "summary": gate_err[:220], "issueCount": 1}],
+                                "issues": [{"timeS": 0.0, "worker": "Gate", "rule": "post_worker_gate.py", "problem": gate_err[:320]}],
+                            },
+                        )
+                    )
+                    continue
+
+                # 2. Ocena przez 4 Niezaleznych Sedziow (+ do 2 rund automatycznej samonaprawy, jesli auto_fix_enabled)
+                max_rounds = 3 if auto_fix_enabled else 1
+                rep: Dict[str, Any] = {}
+                for r_idx in range(max_rounds):
+                    print(f"  [4 SEDZIOW OBRAZU 50/50] Sprawdzam {code} (runda {r_idx + 1}/{max_rounds}: 1.Rytm/Audio | 2.B-rolle | 3.Napisy/Plamy | 4.Styl/Kraj, $0.00 API)...", flush=True)
+                    tl = it.get("timeline") or {}
+                    rep = vqa.judge_video_50_50(
+                        code=code,
+                        rip_mp4=snap_paths[code],
+                        orig_mp4=it["orig_path"],
+                        market=market,
+                        product_type=prod_type,
+                        brand=brand,
+                        knots=it.get("knots"),
+                        shots=tl.get("shots"),
+                        pills=tl.get("pills"),
+                        vo_segments=tl.get("voSegments"),
+                        extra_rules_lines=live_rules,
+                        use_cache=(r_idx == 0),
+                    )
+                    if rep.get("status") != "fail" or not auto_fix_enabled or r_idx >= max_rounds - 1:
+                        break
+                    print(f"    -> [AUTO-NAPRAWA CHIRURGICZNA {r_idx + 1}/2] Odpalam osobnego Workera-Chirurga dla {code}...", flush=True)
+                    fixed = vqa.run_surgical_autofix_worker(
+                        folder=folder,
+                        code=code,
+                        rip_mp4=it["rip_path"],
+                        orig_mp4=it["orig_path"],
+                        qa_report=rep,
+                        round_num=r_idx + 1,
+                    )
+                    if not fixed:
+                        break
+                    # Odswiez snapshot i metadane po udanej auto-naprawie
+                    new_sha = sha256_file(it["rip_path"])
+                    new_snap = snap_root / f"{code}_{new_sha[:16]}.mp4"
+                    shutil.copy2(it["rip_path"], new_snap)
+                    snap_paths[code] = new_snap
+                    it["sha256"] = new_sha
+                    it["mtime"] = int(it["rip_path"].stat().st_mtime)
+                    it["dur_rip_s"] = probe_duration_s(new_snap)
+                    it["timeline"] = _extract_timeline_for_code(folder, code, it["dur_rip_s"])
+                    sha = new_sha
+                    gate_err2 = _verify_single_mp4_gate(code, new_snap, new_sha)
+                    if gate_err2:
+                        rep = {
+                            "status": "fail",
+                            "summary": "Auto-naprawa zlamala bramke post_worker_gate.py",
+                            "sheetPath": rep.get("sheetPath"),
+                            "workers": [{"id": "post_worker_gate", "label": "0. Bramka post_worker_gate.py", "status": "fail", "summary": gate_err2[:220], "issueCount": 1}],
+                            "issues": [{"timeS": 0.0, "worker": "Gate", "rule": "post_worker_gate.py", "problem": gate_err2[:320]}],
+                        }
+                        break
+
                 sheet_p = Path(str(rep.get("sheetPath") or "")) if rep.get("sheetPath") else None
                 workers_list = rep.get("workers") or []
-                if rep.get("status") == "fail":
-                    n_try = _record_failed_qa_attempt(attempt_key, sha)
-                    if not allow_qa_warn and n_try <= 2:
+
+                # FAIL-CLOSED: zarowno `fail`, jak i `unverified` (timeout sedziego) blokuja push (exit 2), chyba ze jawnie podano --allow-qa-warn!
+                if rep.get("status") in ("fail", "unverified"):
+                    if not allow_qa_warn:
                         blocked_failures.append((code, rep))
                         continue
-                    # 3. rozna proba (lub jawny --allow-qa-warn): przepusc z pomaranczowym alarmem na /review
                     sheet_url = upload_media_if_needed(api_base, token, sheet_p, "image", media_cache, prefer_local_stream=args.local_fast) if (sheet_p and sheet_p.is_file()) else ""
                     visual_qa_by_code[code] = {
                         "status": "warn",
@@ -850,10 +963,10 @@ def cmd_push(args: argparse.Namespace) -> int:
                         "checkedAt": str(rep.get("checkedAt") or ""),
                     }
                 else:
-                    _clear_qa_attempts(attempt_key)
+                    _clear_qa_attempts(f"{slug}:{code}")
                     sheet_url = upload_media_if_needed(api_base, token, sheet_p, "image", media_cache, prefer_local_stream=args.local_fast) if (sheet_p and sheet_p.is_file()) else ""
                     visual_qa_by_code[code] = {
-                        "status": "pass" if rep.get("status") == "pass" else "unverified",
+                        "status": "pass",
                         "checkedShots": int(rep.get("checkedShots") or 0),
                         "summary": _clean(str(rep.get("summary") or "")),
                         "workers": workers_list,
@@ -868,6 +981,7 @@ def cmd_push(args: argparse.Namespace) -> int:
                 sys.stderr.write("\n====================================================================\n")
                 sys.stderr.write("[BLOKADA 4 SEDZIOW OBRAZU 50/50 (EXIT 2) - POPRAW ZANIM WYSLESZ NA STRONE]\n")
                 for b_code, b_rep in blocked_failures:
+                    (folder / f"qa_autofix_{b_code}.json").write_text(json.dumps(b_rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                     sys.stderr.write(f"\n* {b_code}: {b_rep.get('summary')}\n")
                     sys.stderr.write(f"  Arkusz 50/50: {b_rep.get('sheetPath')}\n")
                     for w_r in (b_rep.get("workers") or []):
@@ -875,53 +989,64 @@ def cmd_push(args: argparse.Namespace) -> int:
                     for iss in (b_rep.get("issues") or []):
                         w_tag = f"[{iss.get('worker')}] " if iss.get("worker") else ""
                         sys.stderr.write(f"  - @{float(iss.get('timeS') or 0):.1f}s {w_tag}[{iss.get('rule')}]: {iss.get('problem')}\n")
-                sys.stderr.write("\nPopraw powyzsze ujecia lokalnie (surgical_patch / patch_fast.py) i uruchom `push` ponownie.\n")
+                sys.stderr.write("\nPopraw powyzsze ujecia lokalnie (albo odpal z `--auto-fix`) i uruchom `push` ponownie.\n")
                 sys.stderr.write("====================================================================\n")
                 return 2
 
-    is_localhost = "127.0.0.1" in api_base or "localhost" in api_base
-    include_masters = bool(getattr(args, "include_masters", False))
-    import concurrent.futures
+        # Sprawdz ponownie SHA-256 na dysku przed wysylka (ochrona przed podmiana pliku w trakcie oceny!)
+        for it in discovered:
+            live_sha = sha256_file(it["rip_path"])
+            if live_sha != it["sha256"]:
+                sys.stderr.write(f"[BLAD WYSCIGU PLIKU (EXIT 2)] Plik {it['rip_path']} zostal zmieniony przez inny proces w trakcie oceny Sedziow! Ponow push.\n")
+                return 2
 
-    def _build_one(it: Dict[str, Any]) -> Dict[str, Any]:
-        code = it["code"]
-        rip_p: Path = it["rip_path"]
-        is_proxy = (not is_localhost) and (not include_masters) and (rip_p.stat().st_size > 12 * 1024 * 1024)
-        rip_url = upload_media_if_needed(api_base, token, rip_p, "video", media_cache, prefer_local_stream=args.local_fast, force_master=include_masters)
-        master_url = rip_url if (not is_proxy) else ""
-        orig_url = (
-            upload_media_if_needed(api_base, token, it["orig_path"], "video", media_cache, prefer_local_stream=args.local_fast)
-            if it["orig_path"]
-            else ""
-        )
-        qa_url = (
-            upload_media_if_needed(api_base, token, it["qa_path"], "image", media_cache, prefer_local_stream=args.local_fast)
-            if it["qa_path"]
-            else ""
-        )
-        rec_out: Dict[str, Any] = {
-            "code": code,
-            "ripMediaUrl": rip_url,
-            "masterMediaUrl": master_url,
-            "isPreviewProxy": is_proxy,
-            "origMediaUrl": orig_url,
-            "qaSheetUrl": qa_url,
-            "localRipPath": str(rip_p),
-            "localOrigPath": str(it["orig_path"] or ""),
-            "durRipS": it["dur_rip_s"],
-            "durOrigS": it["dur_orig_s"],
-            "sha256": it["sha256"],
-            "mtime": it["mtime"],
-            "knots": it["knots"],
-            "timeline": it["timeline"],
-            "adCopy": it["ad_copy"],
-        }
-        if code in visual_qa_by_code:
-            rec_out["visualQa"] = visual_qa_by_code[code]
-        return rec_out
+        is_localhost = "127.0.0.1" in api_base or "localhost" in api_base
+        include_masters = bool(getattr(args, "include_masters", False))
+        import concurrent.futures
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        payload_items = list(pool.map(_build_one, discovered))
+        def _build_one(it: Dict[str, Any]) -> Dict[str, Any]:
+            code = it["code"]
+            rip_p: Path = it["rip_path"]
+            snap_p: Path = snap_paths[code]
+            is_proxy = (not is_localhost) and (not include_masters) and (snap_p.stat().st_size > 12 * 1024 * 1024)
+            upload_src = rip_p if args.local_fast else snap_p
+            rip_url = upload_media_if_needed(api_base, token, upload_src, "video", media_cache, prefer_local_stream=args.local_fast, force_master=include_masters)
+            master_url = rip_url if (not is_proxy) else ""
+            orig_url = (
+                upload_media_if_needed(api_base, token, it["orig_path"], "video", media_cache, prefer_local_stream=args.local_fast)
+                if it["orig_path"]
+                else ""
+            )
+            qa_url = (
+                upload_media_if_needed(api_base, token, it["qa_path"], "image", media_cache, prefer_local_stream=args.local_fast)
+                if it["qa_path"]
+                else ""
+            )
+            rec_out: Dict[str, Any] = {
+                "code": code,
+                "ripMediaUrl": rip_url,
+                "masterMediaUrl": master_url,
+                "isPreviewProxy": is_proxy,
+                "origMediaUrl": orig_url,
+                "qaSheetUrl": qa_url,
+                "localRipPath": str(rip_p),
+                "localOrigPath": str(it["orig_path"] or ""),
+                "durRipS": it["dur_rip_s"],
+                "durOrigS": it["dur_orig_s"],
+                "sha256": it["sha256"],
+                "mtime": it["mtime"],
+                "knots": it["knots"],
+                "timeline": it["timeline"],
+                "adCopy": it["ad_copy"],
+            }
+            if code in visual_qa_by_code:
+                rec_out["visualQa"] = visual_qa_by_code[code]
+            return rec_out
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            payload_items = list(pool.map(_build_one, discovered))
+    finally:
+        shutil.rmtree(snap_root, ignore_errors=True)
 
     cache_file.write_text(json.dumps(media_cache, indent=2) + "\n", encoding="utf-8")
     res = api_post_json(
@@ -1046,12 +1171,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
 
     if folder.is_dir():
         (folder / "UWAGI_JAKUBA_DO_TEJ_PACZKI.md").write_text(brief_md + "\n", encoding="utf-8")
-        # CRITICAL: Never overwrite existing local `review_decisions.json` with `{}` when batch does not exist in cloud yet!
+        cloud_payload = json.dumps({"slug": slug, "revision": revision, "items": decisions}, ensure_ascii=False, indent=2) + "\n"
+        # Osobny plik chmurowy, ktorego lokalny demon Chrome HTML nigdy nie nadpisze!
+        (folder / ".szekspir_cloud_decisions.json").write_text(cloud_payload, encoding="utf-8")
         if decisions or not (folder / "review_decisions.json").is_file():
-            (folder / "review_decisions.json").write_text(
-                json.dumps({"slug": slug, "revision": revision, "items": decisions}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            (folder / "review_decisions.json").write_text(cloud_payload, encoding="utf-8")
         (folder / ".szekspir_pull_receipt.json").write_text(
             json.dumps({"slug": slug, "revision": revision, "pulled_at": time.time(), "folder": str(folder)}, indent=2) + "\n",
             encoding="utf-8",
@@ -1186,6 +1310,8 @@ def main() -> None:
     p_push.add_argument("--include-masters", action="store_true")
     p_push.add_argument("--skip-visual-qa", action="store_true", help="Tylko do masowego importu historycznych paczek")
     p_push.add_argument("--allow-qa-warn", action="store_true", help="Wymus wyslanie z pomaranczowa flaga OSTRZEZENIE zamiast exit 2")
+    p_push.add_argument("--auto-fix", action="store_true", help="Przy bledzie Sedziow uruchom automatycznie do 2 rund Workera-Chirurga")
+    p_push.add_argument("--no-auto-fix", action="store_true", help="Wylacz automatyczna samonaprawe przy pushu")
 
     p_mast = sub.add_parser("push-masters")
     p_mast.add_argument("folder")
