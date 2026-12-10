@@ -518,17 +518,36 @@ def _extract_timeline_for_code(folder: Path, code: str, dur_rip: float) -> Dict[
     pills: List[Dict[str, Any]] = []
     vo_segs: List[Dict[str, Any]] = []
 
-    # Check timeline_<CODE>.json or rip_map_<CODE>.json or clean_captions_<CODE>.json
-    for cand in list(folder.glob(f"**/timeline_{code}.json")) + list(folder.glob(f"**/rip_map_{code}.json")):
+    # Check timeline_<CODE>.json, rip_map_<CODE>.json, shot_plan_<CODE>.json, or plans/<CODE>.json
+    for cand in (
+        list(folder.glob(f"**/timeline_{code}.json"))
+        + list(folder.glob(f"**/rip_map_{code}.json"))
+        + list(folder.glob(f"**/shot_plan_{code}.json"))
+        + list(folder.glob(f"**/plans/{code}.json"))
+    ):
         try:
             d = json.loads(cand.read_text(encoding="utf-8"))
-            raw_shots = d.get("shots") or d.get("segments") or []
+            raw_shots = d.get("shots") or d.get("segments") or d.get("segs") or []
             for idx, sh in enumerate(raw_shots):
                 if isinstance(sh, dict):
-                    s0 = float(sh.get("start_s") or sh.get("t0") or (sh.get("p0", 0) / 30.0))
-                    s1 = float(sh.get("end_s") or sh.get("t1") or (sh.get("p1", 0) / 30.0))
+                    s0 = float(sh.get("start_s") or sh.get("t0") or sh.get("dst0") or (sh.get("p0", 0) / 30.0))
+                    s1 = float(sh.get("end_s") or sh.get("t1") or sh.get("dst1") or (sh.get("p1", 0) / 30.0))
                     if s1 > s0:
                         shots.append({"index": idx + 1, "startS": round(s0, 2), "endS": round(s1, 2), "label": _clean(str(sh.get("src") or sh.get("label") or f"Ujecie {idx+1}"))[:60]})
+            if not pills and isinstance(d.get("cards") or d.get("pills"), list):
+                for idx, p in enumerate(d.get("cards") or d.get("pills") or []):
+                    if isinstance(p, dict):
+                        t0 = float(p.get("t0") if "t0" in p else p.get("start", 0))
+                        t1 = float(p.get("t1") if "t1" in p else p.get("end", 0))
+                        if t1 > t0:
+                            pills.append({"index": idx + 1, "startS": round(t0, 2), "endS": round(t1, 2), "text": _clean(str(p.get("text") or " ".join(p.get("lines") or [])))[:90]})
+            if not vo_segs and isinstance(d.get("sents") or d.get("sentences"), list):
+                for s_item in (d.get("sents") or d.get("sentences") or []):
+                    if isinstance(s_item, dict):
+                        st0 = float(s_item.get("t0") if "t0" in s_item else s_item.get("start", 0))
+                        st1 = float(s_item.get("t1") if "t1" in s_item else s_item.get("end", 0))
+                        if st1 > st0:
+                            vo_segs.append({"startS": round(st0, 2), "endS": round(st1, 2), "text": _clean(str(s_item.get("text") or ""))[:110]})
             if shots:
                 break
         except Exception:
@@ -797,7 +816,7 @@ def cmd_push(args: argparse.Namespace) -> int:
                     }
                     continue
 
-                print(f"  [SEDZIA OBRAZU 50/50] Sprawdzam {code} klatka po klatce z oryginalem ($0.00 API)...", flush=True)
+                print(f"  [4 SEDZIOW OBRAZU 50/50] Sprawdzam {code} (1.Rytm Zdan | 2.B-rolle | 3.Napisy/Plamy | 4.Styl/Kraj, $0.00 API)...", flush=True)
                 tl = it.get("timeline") or {}
                 rep = vqa.judge_video_50_50(
                     code=code,
@@ -813,6 +832,7 @@ def cmd_push(args: argparse.Namespace) -> int:
                     extra_rules_lines=live_rules,
                 )
                 sheet_p = Path(str(rep.get("sheetPath") or "")) if rep.get("sheetPath") else None
+                workers_list = rep.get("workers") or []
                 if rep.get("status") == "fail":
                     n_try = _record_failed_qa_attempt(attempt_key, sha)
                     if not allow_qa_warn and n_try <= 2:
@@ -824,6 +844,7 @@ def cmd_push(args: argparse.Namespace) -> int:
                         "status": "warn",
                         "checkedShots": int(rep.get("checkedShots") or 0),
                         "summary": _clean(str(rep.get("summary") or "")),
+                        "workers": workers_list,
                         "issues": rep.get("issues") or [],
                         "sheetUrl": sheet_url,
                         "checkedAt": str(rep.get("checkedAt") or ""),
@@ -835,6 +856,7 @@ def cmd_push(args: argparse.Namespace) -> int:
                         "status": "pass" if rep.get("status") == "pass" else "unverified",
                         "checkedShots": int(rep.get("checkedShots") or 0),
                         "summary": _clean(str(rep.get("summary") or "")),
+                        "workers": workers_list,
                         "issues": [],
                         "sheetUrl": sheet_url,
                         "checkedAt": str(rep.get("checkedAt") or ""),
@@ -844,12 +866,15 @@ def cmd_push(args: argparse.Namespace) -> int:
             if blocked_failures:
                 cache_file.write_text(json.dumps(media_cache, indent=2) + "\n", encoding="utf-8")
                 sys.stderr.write("\n====================================================================\n")
-                sys.stderr.write("[BLOKADA SEDZIEGO OBRAZU 50/50 (EXIT 2) - POPRAW ZANIM WYSLESZ NA STRONE]\n")
+                sys.stderr.write("[BLOKADA 4 SEDZIOW OBRAZU 50/50 (EXIT 2) - POPRAW ZANIM WYSLESZ NA STRONE]\n")
                 for b_code, b_rep in blocked_failures:
                     sys.stderr.write(f"\n* {b_code}: {b_rep.get('summary')}\n")
                     sys.stderr.write(f"  Arkusz 50/50: {b_rep.get('sheetPath')}\n")
+                    for w_r in (b_rep.get("workers") or []):
+                        sys.stderr.write(f"  [{str(w_r.get('status') or '').upper()}] {w_r.get('label')}: {w_r.get('summary')}\n")
                     for iss in (b_rep.get("issues") or []):
-                        sys.stderr.write(f"  - @{float(iss.get('timeS') or 0):.1f}s [{iss.get('rule')}]: {iss.get('problem')}\n")
+                        w_tag = f"[{iss.get('worker')}] " if iss.get("worker") else ""
+                        sys.stderr.write(f"  - @{float(iss.get('timeS') or 0):.1f}s {w_tag}[{iss.get('rule')}]: {iss.get('problem')}\n")
                 sys.stderr.write("\nPopraw powyzsze ujecia lokalnie (surgical_patch / patch_fast.py) i uruchom `push` ponownie.\n")
                 sys.stderr.write("====================================================================\n")
                 return 2

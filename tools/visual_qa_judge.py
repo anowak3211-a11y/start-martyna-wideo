@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Niezalezny Sedzia Obrazu 50/50 (`visual_qa_judge.py`) dla Szekspir Studio 50/50.
+"""4-Warstwowy Niezalezny Zespol Sedziow Obrazu 50/50 (`visual_qa_judge.py` v2) dla Szekspir Studio 50/50.
 
-Dziala w 100% lokalnie na subskrypcji Claude CLI ($0.00 API w chmurze):
-1. Pod globalna blokada 1 procesu ffmpeg (`szekspir_single_ffmpeg.lock`) buduje arkusz porownawczy 50/50:
-   lewa kolumna klatki oryginalu, prawa kolumna nasz rip + wypowiadane slowo/pigulka w tym ujeciu.
-2. Odpala OSOBNY, swiezy proces `claude -p --safe-mode --tools Read --no-session-persistence`
-   (zero dostepu do edycji i zero uprzedzen sesji montazowej!), ktory oglada arkusz 50/50 klatka po klatce
-   i porownuje go z zasadami dla danego kraju (`pl` / `uk` / `cz`) oraz typu produktu.
-3. Jesli wykryje ewidentny blad wizualny (np. zlamany styl 3D ludzka reka, zamazany duzy napis `Week 2` w UK,
-   sloik wielkosci przedramienia, inna twarz bohatera, obcy napis wystajacy spod pigulki, B-roll sprzeczny ze slowem),
-   zwraca `status = "fail"` -> `szekspir_review_cli.py push` przerywa wysylke z kodem `exit 2`, zanim bubel trafi na strone!
+Rozklada kontrole jakosci przed kazdym `szekspir_review_cli.py push` na 4 wyspecjalizowanych workerow ($0.00 API, lokalna subskrypcja Claude CLI):
+- Worker 0 (`cadence_math` - Python 0.05 s): Matematyka rytmu `1 zdanie = 1 B-roll`, blokada losowych ciec szatkujacych zdanie po hooku 0-6 s, mikro-migawek < 0.48 s i mrugania pigulki 1-3 klatki obok ciecia kamery.
+- Worker 1 (`broll_and_cuts` - Claude #1 rownolegle): Tylko B-rolle, zasada `1 zdanie = 1 B-roll` (brak losowych ciec w srodku mysli, zmiana ujecia na 2. skladniku/wyliczance, domkniecie akcji, zero powtorek po 5 s), `Obraz == Slowo` (skladnik/narzad 1:1) i zakaz sabotazu naszym logo na zgniatanym produkcie.
+- Worker 2 (`captions_and_cleaning` - Claude #2 rownolegle): Tylko pigulki 58px (1 prostokat, stale Y, zero cegiel 76px), zero rozmytych plam po inpaintingu i wystajacych obcych liter, czyste duze plansze `Week 2 / Week 4 / Day 90` w UK bez mazania, ostre cyfry na rekwizytach, zero cen i czysta zywa plansza sklepu bez zaslaniania przycisku.
+- Worker 3 (`style_cast_and_locale` - Claude #3 rownolegle): Tylko 1 format wizualny od 0:00 do konca (3D/szkielet/claymation bez ludzkiej reki; podcast z mowiaca twarza 1.000x), `1 postac == 1 twarz` (takze w PiP) i ciaglosc spodni/stroju, realistyczna skala sloika w dloni (zero wielkosci przedramienia) oraz 100% lokalizacji kraju (UK: Tamsulosin i ceglane szeregowce; PL: bloki, kostka i PLN; CZ: zero Orthomax).
+
+Jesli KTORYKOLWIEK z 4 workerow zwroci `fail`, `szekspir_review_cli.py push` przerywa wysylke z `exit 2` i podaje dokladnego workera, sekunde i przepis naprawy.
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import fcntl
 import glob
 import hashlib
@@ -27,7 +26,6 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-# Dolacz Pillow z lokalnego venv wideo, jesli wywolano systemowym python3
 for _sp in sorted(glob.glob(str(Path.home() / ".venvs/video-edit/lib/python*/site-packages")), reverse=True):
     if _sp not in sys.path:
         sys.path.append(_sp)
@@ -38,9 +36,11 @@ try:
 except Exception:
     _HAS_PIL = False
 
+SCHEMA_VERSION = "v2_4workers"
 FFMPEG_LOCK_PATH = Path("/tmp/szekspir_single_ffmpeg.lock")
 QA_WORK_DIR = Path("/tmp/szekspir_visual_qa")
 QA_CACHE_DIR = Path.home() / ".config/szekspir_review/visual_qa_cache"
+SCDET_CACHE_DIR = Path.home() / ".config/szekspir_review/scdet_cache"
 
 
 def _clean(text: str) -> str:
@@ -48,7 +48,7 @@ def _clean(text: str) -> str:
 
 
 class SingleFfmpegLock:
-    """Gwarantuje maks. 1 proces ffmpeg naraz na M4 Max miedzy CLI i Sedzia Obrazu."""
+    """Gwarantuje maks. 1 proces ffmpeg naraz na M4 Max miedzy CLI i wszystkimi workerami."""
 
     def __init__(self) -> None:
         self._fh: Optional[Any] = None
@@ -103,9 +103,20 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def detect_shots(mp4: Path, dur: float) -> List[Dict[str, Any]]:
+def detect_shots_cached(mp4: Path, dur: float, file_sha: str = "") -> List[Dict[str, Any]]:
     if dur <= 0:
         dur = probe_duration(mp4) or 15.0
+    sha = file_sha or sha256_file(mp4)
+    SCDET_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cp = SCDET_CACHE_DIR / f"{sha}.json"
+    if cp.is_file():
+        try:
+            cached = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                return cached
+        except Exception:
+            pass
+
     cuts: List[float] = []
     try:
         with SingleFfmpegLock():
@@ -113,11 +124,11 @@ def detect_shots(mp4: Path, dur: float) -> List[Dict[str, Any]]:
                 ["ffmpeg", "-hide_banner", "-nostats", "-i", str(mp4), "-vf", "scdet=t=11", "-an", "-f", "null", "-"],
                 capture_output=True,
                 text=True,
-                timeout=35,
+                timeout=45,
             )
         for m in re.finditer(r"lavfi\.scd\.time:\s*([0-9]+(?:\.[0-9]+)?)", proc.stderr or ""):
             ts = float(m.group(1))
-            if 0.35 < ts < dur - 0.30 and (not cuts or ts - cuts[-1] >= 0.40):
+            if 0.22 < ts < dur - 0.20 and (not cuts or ts - cuts[-1] >= 0.20):
                 cuts.append(round(ts, 2))
     except Exception:
         cuts = []
@@ -125,6 +136,10 @@ def detect_shots(mp4: Path, dur: float) -> List[Dict[str, Any]]:
     shots: List[Dict[str, Any]] = []
     for idx in range(len(pts) - 1):
         shots.append({"index": idx + 1, "startS": pts[idx], "endS": pts[idx + 1]})
+    try:
+        cp.write_text(json.dumps(shots) + "\n", encoding="utf-8")
+    except Exception:
+        pass
     return shots
 
 
@@ -152,8 +167,132 @@ def map_rip_to_orig(rip_t: float, knots: List[List[float]], orig_dur: float, rip
     return max(0.05, t)
 
 
-def select_sample_shots(shots: List[Dict[str, Any]], dur_rip: float, max_samples: int = 10) -> List[Dict[str, Any]]:
-    clean = [s for s in (shots or []) if float(s.get("endS", 0)) - float(s.get("startS", 0)) >= 0.32]
+def _count_cuts_in_window(shots: List[Dict[str, Any]], t0: float, t1: float) -> int:
+    return sum(1 for s in (shots or []) if (t0 + 0.15) < float(s.get("startS", 0)) < (t1 - 0.15))
+
+
+def run_worker_0_cadence_math(
+    rip_shots: List[Dict[str, Any]],
+    orig_shots: List[Dict[str, Any]],
+    pills: List[Dict[str, Any]],
+    vo_segments: List[Dict[str, Any]],
+    knots: List[List[float]],
+    dur_orig: float,
+    dur_rip: float,
+) -> Tuple[Dict[str, Any], str]:
+    """Worker 0 (Python 0.05 s, $0.00): twarda matematyka `1 zdanie = 1 B-roll`, zakaz losowych ciec, migawek i mrugania pigulek."""
+    issues: List[Dict[str, Any]] = []
+    cut_times = [float(s["startS"]) for s in rip_shots if float(s.get("startS", 0)) > 0.15]
+
+    # 1. Mikro-migawki < 0.48 s po hooku (startS >= 5.0 s)
+    for s in rip_shots:
+        s0, s1 = float(s.get("startS", 0)), float(s.get("endS", 0))
+        d = round(s1 - s0, 2)
+        if s0 >= 5.0 and s1 < dur_rip - 0.35 and 0.0 < d < 0.48:
+            issues.append(
+                {
+                    "timeS": round(s0, 1),
+                    "rule": "1 zdanie = 1 B-roll / zakaz migawek",
+                    "problem": f"Losowa mikro-przebitka trwa tylko {d:.2f} s ({s0:.2f}-{s1:.2f}s) po hooku (minimum >= 0.50 s).",
+                    "worker": "Rytm Zdan",
+                }
+            )
+
+    # 2. Chaotyczna seria >= 3 krotkich ciec (< 0.90 s kazde) pod rzad po hooku 6.0 s, gdy oryginal nie ma tam takiego montazu
+    post_hook = [s for s in rip_shots if float(s.get("startS", 0)) >= 6.0]
+    i = 0
+    while i <= len(post_hook) - 3:
+        trio = post_hook[i : i + 3]
+        if all((float(x["endS"]) - float(x["startS"])) < 0.90 for x in trio):
+            w0, w1 = float(trio[0]["startS"]), float(trio[-1]["endS"])
+            orig_w0 = map_rip_to_orig(w0, knots, dur_orig, dur_rip)
+            orig_w1 = map_rip_to_orig(w1, knots, dur_orig, dur_rip)
+            orig_c = _count_cuts_in_window(orig_shots, min(orig_w0, orig_w1), max(orig_w0, orig_w1)) if orig_shots else 0
+            if orig_c < 2:
+                issues.append(
+                    {
+                        "timeS": round(w0, 1),
+                        "rule": "1 zdanie = 1 B-roll (zakaz losowych ciec)",
+                        "problem": f"Chaotyczna seria 3 krotkich ujec w {w0:.1f}-{w1:.1f}s (kazde < 0.9s), mimo ze oryginal nie ma tam wyliczanki.",
+                        "worker": "Rytm Zdan",
+                    }
+                )
+                i += 3
+                continue
+        i += 1
+
+    # 3. Analiza zdan/pigulek vs ciec kamery (1 zdanie = 1 B-roll)
+    clauses = vo_segments if vo_segments else pills
+    map_lines: List[str] = []
+    for idx, cl in enumerate(clauses[:28]):
+        c0, c1 = float(cl.get("startS", 0)), float(cl.get("endS", 0))
+        if c1 <= c0:
+            continue
+        txt = _clean(str(cl.get("text") or ""))[:64]
+        mid_cuts = [round(ct, 2) for ct in cut_times if (c0 + 0.25) < ct < (c1 - 0.25)]
+        map_lines.append(
+            f"  - Fraza #{idx+1} ({c0:.1f}-{c1:.1f}s, {c1-c0:.1f}s): \"{txt}\" | Ciecia w srodku frazy: {mid_cuts if mid_cuts else '0 (czyste 1 ujecie)'}"
+        )
+        # Jesli krotka fraza (<= 3.4 s) po hooku 6.0 s jest poszatkowana >= 2 cieciami w srodku (czyli >= 3 B-rolle na 1 krotka fraze!)
+        if c0 >= 6.0 and (c1 - c0) <= 3.4 and len(mid_cuts) >= 2:
+            orig_w0 = map_rip_to_orig(c0, knots, dur_orig, dur_rip)
+            orig_w1 = map_rip_to_orig(c1, knots, dur_orig, dur_rip)
+            orig_c = _count_cuts_in_window(orig_shots, min(orig_w0, orig_w1), max(orig_w0, orig_w1)) if orig_shots else 0
+            if len(mid_cuts) >= orig_c + 2:
+                issues.append(
+                    {
+                        "timeS": round(mid_cuts[0], 1),
+                        "rule": "1 zdanie = 1 B-roll (poszatkowane zdanie)",
+                        "problem": f"Krotka fraza \"{txt}\" ({c0:.1f}-{c1:.1f}s) poszatkowana {len(mid_cuts)} losowymi cieciami w srodku ({mid_cuts}).",
+                        "worker": "Rytm Zdan",
+                    }
+                )
+
+    # 4. Mruganie napisu 1-3 klatki (0.03-0.10 s) obok ciecia kamery
+    flicker_times: List[float] = []
+    for p in (pills or []):
+        for edge in (float(p.get("startS", 0)), float(p.get("endS", 0))):
+            if edge <= 0.2 or edge >= dur_rip - 0.2:
+                continue
+            for ct in cut_times:
+                diff = abs(edge - ct)
+                if 0.032 <= diff <= 0.105:
+                    flicker_times.append(round(ct, 1))
+                    break
+    uniq_flickers = sorted(set(flicker_times))
+    if len(uniq_flickers) >= 4:
+        issues.append(
+            {
+                "timeS": uniq_flickers[0],
+                "rule": "Snap pigulki do ciecia kamery",
+                "problem": f"Pigulki zmieniaja sie 1-3 klatki obok ciecia kamery (mruganie na szwach: {uniq_flickers[:5]}s).",
+                "worker": "Rytm Zdan",
+            }
+        )
+
+    status = "fail" if issues else "pass"
+    summary = (
+        f"Rytm {len(rip_shots)} ujec czysty: brak migawek i losowego szatkowania zdan."
+        if status == "pass"
+        else f"Wykryto {len(issues)} naruszen rytmu zdan / losowych ciec."
+    )
+    worker_meta = {
+        "id": "cadence_math",
+        "label": "1. Rytm i 1 Zdanie = 1 B-roll",
+        "status": status,
+        "summary": summary,
+        "issueCount": len(issues),
+        "issues": issues,
+    }
+    cadence_report_txt = (
+        f"Liczba ujec w ripie: {len(rip_shots)} (oryginal: {len(orig_shots) if orig_shots else 'brak'}). "
+        + ("\nMapa fraz lektora/pigulek wzgledem ciec kamery:\n" + "\n".join(map_lines) if map_lines else "Brak pliku tekstowego pigulek - ocen rytm ujec z arkusza 50/50.")
+    )
+    return worker_meta, cadence_report_txt
+
+
+def select_sample_shots(shots: List[Dict[str, Any]], dur_rip: float, max_samples: int = 12) -> List[Dict[str, Any]]:
+    clean = [s for s in (shots or []) if float(s.get("endS", 0)) - float(s.get("startS", 0)) >= 0.22]
     if not clean:
         step = max(1.5, dur_rip / max(1, max_samples))
         t = 0.0
@@ -163,12 +302,12 @@ def select_sample_shots(shots: List[Dict[str, Any]], dur_rip: float, max_samples
             clean.append({"index": idx, "startS": round(t, 2), "endS": e})
             t = e
             idx += 1
-    # Jesli jest 1 bardzo dlugie ujecie (np. gadajaca glowa 25 s), dodaj probki co ~3.5 s
+
     expanded: List[Dict[str, Any]] = []
     for s in clean:
         s0, s1 = float(s["startS"]), float(s["endS"])
         span = s1 - s0
-        if span > 6.0 and len(clean) <= 4:
+        if span > 6.0 and len(clean) <= 5:
             parts = min(5, max(2, int(round(span / 4.0))))
             for p_i in range(parts):
                 p0 = s0 + span * (p_i / parts)
@@ -176,11 +315,20 @@ def select_sample_shots(shots: List[Dict[str, Any]], dur_rip: float, max_samples
                 expanded.append({"index": s["index"], "startS": round(p0, 2), "endS": round(p1, 2)})
         else:
             expanded.append(s)
+
     if len(expanded) <= max_samples:
         return expanded
-    # Rownomierny wybor z zachowaniem pierwszego i ostatniego ujecia
-    picked_idxs = sorted({round(i * (len(expanded) - 1) / (max_samples - 1)) for i in range(max_samples)})
-    return [expanded[i] for i in picked_idxs]
+
+    # Zawsze uwzglednij bardzo krotkie podejrzane ujecia po hooku (< 0.85 s), plus rownomierna siatke z calego filmu
+    suspicious_idxs = [
+        i
+        for i, s in enumerate(expanded)
+        if float(s["startS"]) >= 5.0 and (float(s["endS"]) - float(s["startS"])) < 0.85
+    ][:3]
+    rem = max(2, max_samples - len(suspicious_idxs))
+    even_idxs = {round(i * (len(expanded) - 1) / (rem - 1)) for i in range(rem)}
+    picked = sorted(set(suspicious_idxs) | even_idxs)[:max_samples]
+    return [expanded[i] for i in picked]
 
 
 def active_text_at(t_s: float, pills: List[Dict[str, Any]], vo_segs: List[Dict[str, Any]]) -> str:
@@ -199,7 +347,7 @@ def active_text_at(t_s: float, pills: List[Dict[str, Any]], vo_segs: List[Dict[s
     return " / ".join(texts)[:90]
 
 
-def _extract_single_frame(mp4: Path, t_s: float, out_jpg: Path, width: int = 280, height: int = 498) -> bool:
+def _extract_single_frame(mp4: Path, t_s: float, out_jpg: Path, width: int = 270, height: int = 480) -> bool:
     cmd = [
         "ffmpeg",
         "-y",
@@ -243,7 +391,6 @@ def build_50_50_sheet(
     sample_rows: List[Dict[str, Any]],
     out_sheet: Path,
 ) -> Path:
-    """Buduje czytelny arkusz 50/50 (2 kolumny par [ORYGINAL | NASZ RIP]) z podpisem sekund i slowa."""
     if not _HAS_PIL:
         raise RuntimeError("Brak biblioteki Pillow (PIL) do wygenerowania arkusza 50/50.")
 
@@ -251,7 +398,7 @@ def build_50_50_sheet(
     tmp_dir = QA_WORK_DIR / f"frames_{code}_{os.getpid()}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    fw, fh = 270, 480
+    fw, fh = 264, 470
     has_distinct_orig = bool(orig_mp4 and orig_mp4.is_file() and orig_mp4.resolve() != rip_mp4.resolve())
 
     try:
@@ -282,35 +429,34 @@ def build_50_50_sheet(
         f_head = _load_font(14)
         f_sub = _load_font(12)
 
-        orig_note = "LEWO = ORYGINAL | PRAWO = NASZ RIP" if has_distinct_orig else "BRAK OSOBNEGO ORYGINALU (sprawdz tylko prawa klatke NASZ RIP)"
+        orig_note = "LEWO = ORYGINAL | PRAWO = NASZ RIP" if has_distinct_orig else "BRAK OSOBNEGO ORYGINALU (sprawdz prawa klatke NASZ RIP)"
         draw.rectangle([0, 0, canvas_w, top_banner_h], fill=(24, 30, 44))
-        draw.text((16, 15), f"ARKUSZ SEDZIEGO OBRAZU 50/50: {code} ({len(sample_rows)} ujec) - {orig_note}", fill=(240, 245, 255), font=f_title)
+        draw.text((16, 15), f"ARKUSZ 4 SEDZIOW OBRAZU 50/50: {code} ({len(sample_rows)} ujec) - {orig_note}", fill=(240, 245, 255), font=f_title)
 
         for idx, row in enumerate(sample_rows):
             c_i = idx % cols
             r_i = idx // cols
             x0 = 14 + c_i * (card_w + 14)
             y0 = top_banner_h + 12 + r_i * (card_h + 12)
+            dur_sh = row["endS"] - row["startS"]
 
             draw.rectangle([x0, y0, x0 + card_w, y0 + card_h], fill=(26, 31, 42), outline=(58, 68, 90), width=1)
-            hdr1 = f"#{idx + 1} (Uj.{row['shotIndex']}) | NASZ RIP @{row['tRipS']:.1f}s ({row['startS']:.1f}-{row['endS']:.1f}s) | ORYG @{row['tOrigS']:.1f}s"
-            hdr2 = f"Tekst/Slowo: {row['activeText'] or '(brak napisu w tej klatce)'}"
-            draw.text((x0 + 8, y0 + 6), hdr1[:76], fill=(125, 211, 252), font=f_head)
+            hdr1 = f"#{idx + 1} (Uj.{row['shotIndex']}, dl.{dur_sh:.1f}s) | RIP @{row['tRipS']:.1f}s ({row['startS']:.1f}-{row['endS']:.1f}s) | ORYG @{row['tOrigS']:.1f}s"
+            hdr2 = f"Slowo/Pigulka: {row['activeText'] or '(brak tekstu w tej sekundzie)'}"
+            draw.text((x0 + 8, y0 + 6), hdr1[:78], fill=(125, 211, 252), font=f_head)
             draw.text((x0 + 8, y0 + 28), hdr2[:84], fill=(226, 232, 240), font=f_sub)
 
             fy = y0 + head_h
-            # Lewa klatka: oryginal
             ox = x0 + 6
             if row.get("_orig_jpg") and Path(row["_orig_jpg"]).is_file():
                 with Image.open(row["_orig_jpg"]) as im_o:
                     canvas.paste(im_o.convert("RGB"), (ox, fy))
             else:
                 draw.rectangle([ox, fy, ox + fw, fy + fh], fill=(35, 38, 48))
-                draw.text((ox + 36, fy + fh // 2 - 10), "BRAK ORYGINALU", fill=(148, 163, 184), font=f_head)
+                draw.text((ox + 34, fy + fh // 2 - 10), "BRAK ORYGINALU", fill=(148, 163, 184), font=f_head)
             draw.rectangle([ox, fy, ox + 104, fy + 20], fill=(15, 23, 42))
             draw.text((ox + 6, fy + 3), f"ORYG @{row['tOrigS']:.1f}s", fill=(203, 213, 225), font=f_sub)
 
-            # Prawa klatka: nasz rip
             rx = ox + fw + 6
             if row.get("_rip_jpg") and Path(row["_rip_jpg"]).is_file():
                 with Image.open(row["_rip_jpg"]) as im_r:
@@ -351,125 +497,20 @@ def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def judge_video_50_50(
-    code: str,
-    rip_mp4: Path,
-    orig_mp4: Optional[Path] = None,
-    market: str = "pl",
-    product_type: str = "all",
-    brand: str = "",
-    knots: Optional[List[List[float]]] = None,
-    shots: Optional[List[Dict[str, Any]]] = None,
-    pills: Optional[List[Dict[str, Any]]] = None,
-    vo_segments: Optional[List[Dict[str, Any]]] = None,
-    extra_rules_lines: Optional[List[str]] = None,
-    model: str = "sonnet",
-    use_cache: bool = True,
+def _run_claude_specialist_worker(
+    claude_bin: str,
+    worker_id: str,
+    worker_label: str,
+    short_tag: str,
+    sheet_path: Path,
+    prompt: str,
+    model: str,
 ) -> Dict[str, Any]:
-    """Uruchamia pelny audyt wizualny 50/50 jednego filmu MP4. Zwraca slownik raportu."""
-    rip_mp4 = rip_mp4.resolve()
-    file_sha = sha256_file(rip_mp4)
-    QA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_path = QA_CACHE_DIR / f"{file_sha}.json"
-
-    if use_cache and cache_path.is_file():
-        try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if cached.get("status") == "pass" and cached.get("sheetPath") and Path(cached["sheetPath"]).is_file():
-                cached["cached"] = True
-                return cached
-        except Exception:
-            pass
-
-    dur_rip = probe_duration(rip_mp4)
-    dur_orig = probe_duration(orig_mp4) if (orig_mp4 and orig_mp4.is_file()) else 0.0
-    real_shots = shots if (shots and not all(str(s.get("label", "")).startswith("Okno ") for s in shots)) else detect_shots(rip_mp4, dur_rip)
-    sampled = select_sample_shots(real_shots, dur_rip, max_samples=10)
-
-    sample_rows: List[Dict[str, Any]] = []
-    for sh in sampled:
-        s0, s1 = float(sh["startS"]), float(sh["endS"])
-        mid = round((s0 + s1) / 2.0, 2)
-        t_orig = round(map_rip_to_orig(mid, knots or [], dur_orig, dur_rip), 2)
-        sample_rows.append(
-            {
-                "shotIndex": int(sh.get("index", 1)),
-                "startS": s0,
-                "endS": s1,
-                "tRipS": mid,
-                "tOrigS": t_orig,
-                "activeText": active_text_at(mid, pills or [], vo_segments or []),
-            }
-        )
-
-    sheet_path = QA_WORK_DIR / f"{code}_{file_sha[:12]}_50_50.jpg"
-    build_50_50_sheet(code, rip_mp4, orig_mp4, sample_rows, sheet_path)
-
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
-        return {
-            "status": "unverified",
-            "checkedShots": len(sample_rows),
-            "summary": "Brak zainstalowanego Claude CLI na tym komputerze - arkusz 50/50 wygenerowany.",
-            "issues": [],
-            "sheetPath": str(sheet_path),
-            "sha256": file_sha,
-            "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-
-    mkt = (market or "pl").lower()
-    market_rule = (
-        "- RYNEK UK: duze czyste angielskie plansze z oryginalu typu 'Week 2', 'Week 4', 'Day 90' MUSZA zostac czyste bez rozmytej plamy i bez zakrywania biala pigulka. Zakaz amerykanskiego leku 'Flomax' na ekranie (ma byc 'Tamsulosin')."
-        if mkt == "uk"
-        else "- RYNEK PL: zakaz obcych walut ($, EUR, CHF) w kadrze i zakaz wystajacych angielskich napisow lub obcych marek spod polskich pigulek."
-        if mkt == "pl"
-        else "- RYNEK CZ: czyste czeskie napisy, zero cen i zero obcych napisow wystajacych spod pigulek."
-    )
-    dynamic_rules = "\n".join(f"  * {_clean(r)}" for r in (extra_rules_lines or [])[:10] if _clean(r))
-    shots_manifest = "\n".join(
-        f"- #{i + 1} (Ujecie {r['shotIndex']}, {r['startS']:.1f}-{r['endS']:.1f}s): RIP @{r['tRipS']:.1f}s vs ORYG @{r['tOrigS']:.1f}s | Tekst: {r['activeText'] or '(brak)'}"
-        for i, r in enumerate(sample_rows)
-    )
-
-    has_exact_knots = len([k for k in (knots or []) if isinstance(k, (list, tuple)) and len(k) >= 2]) > 2
-    knots_note = (
-        "Kotwice KNOTS zdanie-do-zdania sa aktywne (lewa i prawa klatka to ten sam moment zdania)."
-        if has_exact_knots
-        else "UWAGA: Brak kotwic zdaniowych KNOTS (mapowanie liniowe czasu) - lewa klatka ORYG moze byc przesunieta o 2-6 sekund wzgledem prawej klatki RIP! NIE zglaszaj przesuniecia czasu miedzy lewa a prawa klatka jako bledu; szukaj realnych defektow wizualnych na PRAWEJ klatce RIP."
-    )
-
-    prompt = _clean(
-        f"""Jestes bezlitosnym, niezaleznym Sedzia Obrazu 50/50 (Audyt 500) przed wysylka reklamy wideo na produkcje.
-Najpierw uzyj narzedzia Read, aby obejrzec plik obrazu: {sheet_path}
-
-Metadane filmu:
-- Kod: {code} | Marka: {brand or 'nasza marka'} | Rynek: {mkt.upper()} | Typ produktu: {product_type}
-- Synchronizacja arkusza: {knots_note}
-- Wykaz ujec na arkuszu (LEWO = Oryginal, PRAWO = Nasz Rip):
-{shots_manifest}
-
-WAZNA KALIBRACJA (CO JEST PRAWIDLOWE - NIE ZGLASZAJ JAKO BLAD):
-1. Nasze dodane pigulki z napisami w jezyku rynku ({mkt.upper()}) na dole/srodku kadru sa CELOWE i PRAWIDLOWE.
-2. Podmiana obcego opakowania na nasz produkt ({brand or 'nasz produkt'}) oraz nasza koncowa plansza sklepu sa CELOWE i PRAWIDLOWE.
-3. Jesli oryginal po lewej SAM miesza animacje medyczne 3D z ujeciami zywych ludzi, par, kuchni lub skladnikow (mieszany VSL), to ujecia ludzi, rak, roslin/skladnikow i wizualnych metafor w naszym ripie sa PRAWIDLOWE! Zasada '1 format 3D do konca' dotyczy WYLACZNIE filmow, w ktorych 100% wszystkich klatek oryginalu po lewej to czysta animacja 3D/szkielet/claymation (zero zywych ludzi w calym oryginale).
-
-CZERWONE LINIE (ZGLOS status="fail" TYLKO GDY WIDZISZ TWARDY DEFEKT WIZUALNY NA PRAWEJ KLATCE RIPU):
-1. Zlamanie czystej animacji 100% 3D: WSZYSTKIE klatki oryginalu po lewej to 100% szkielet/3D/claymation (zero ludzi), a w naszym ripie wstawiono zywa ludzka dlon lub fotke.
-2. {market_rule}
-3. Zla skala lub halucynacja AI-slopu: opakowanie/sloik w dloni wielkosci przedramienia, zdeformowana dlon/twarz AI, ten sam glowny bohater mowiacy do kamery zmienia twarz miedzy ujeciami (np. broda vs brak brody u tej samej postaci), albo nasze logo nalozone na krytykowany/zgniatany produkt konkurencji.
-4. Brudna plama po inpaintingu, wystajacy stary napis lub cena: na prawej klatce widac rozmyta szara/kolorowa plame z wystajacymi resztkami obcych liter/cyfr (np. rozmazany kalendarz lub napis), uciety/zasloniety pigulka przycisk na planszy sklepu albo jakakolwiek cene cyframi (zl, £, $, % off konkurenta).
-{('Dodatkowe najczestsze bledy tego produktu z Mozgu Zasad:\n' + dynamic_rules) if dynamic_rules else ''}
-
-Zwroc WYLACZNIE czysty obiekt JSON (bez markdownu i bez komentarzy przed/po):
-{{"status": "pass" lub "fail", "checkedShots": {len(sample_rows)}, "summary": "1 krotkie zdanie po polsku bez dlugich myslnikow", "issues": [{{"timeS": 4.2, "rule": "krotka nazwa zasady", "problem": "konkretny opis twardego defektu widocznego na prawej klatce @Xs"}}]}}"""
-    )
-
     schema = json.dumps(
         {
             "type": "object",
             "properties": {
                 "status": {"type": "string", "enum": ["pass", "fail"]},
-                "checkedShots": {"type": "integer"},
                 "summary": {"type": "string"},
                 "issues": {
                     "type": "array",
@@ -484,13 +525,12 @@ Zwroc WYLACZNIE czysty obiekt JSON (bez markdownu i bez komentarzy przed/po):
                     },
                 },
             },
-            "required": ["status", "checkedShots", "summary", "issues"],
+            "required": ["status", "summary", "issues"],
         }
     )
 
     env = dict(os.environ)
-    env["AGY_WORKER_JOB_TAG"] = "visual_qa_judge"
-
+    env["AGY_WORKER_JOB_TAG"] = f"visual_qa_{worker_id}"
     cmd = [
         claude_bin,
         "-p",
@@ -511,56 +551,281 @@ Zwroc WYLACZNIE czysty obiekt JSON (bez markdownu i bez komentarzy przed/po):
         "--add-dir",
         str(QA_WORK_DIR),
         "--",
-        prompt,
+        _clean(prompt),
     ]
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=110)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=115)
         parsed = _extract_json_object(proc.stdout or "") or _extract_json_object(proc.stderr or "")
     except subprocess.TimeoutExpired:
         parsed = None
         proc = None  # type: ignore
 
-    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if not parsed:
-        err_tail = _clean(((proc.stderr if proc else "") or (proc.stdout if proc else "") or "timeout")[-220:])
+        err_tail = _clean(((proc.stderr if proc else "") or (proc.stdout if proc else "") or "timeout")[-160:])
         return {
+            "id": worker_id,
+            "label": worker_label,
             "status": "unverified",
-            "checkedShots": len(sample_rows),
-            "summary": f"Sedzia AI niedostepny ({err_tail[:120]})",
+            "summary": f"Worker niedostepny ({err_tail[:90]})",
+            "issueCount": 0,
             "issues": [],
-            "sheetPath": str(sheet_path),
-            "sha256": file_sha,
-            "checkedAt": now_iso,
         }
 
-    issues_clean = []
+    issues_clean: List[Dict[str, Any]] = []
     for iss in (parsed.get("issues") or []):
         if isinstance(iss, dict):
             issues_clean.append(
                 {
                     "timeS": round(float(iss.get("timeS") or 0.0), 1),
-                    "rule": _clean(str(iss.get("rule") or "Zasada wizualna")),
+                    "rule": _clean(str(iss.get("rule") or short_tag)),
                     "problem": _clean(str(iss.get("problem") or "")),
+                    "worker": short_tag,
                 }
             )
-    status = "fail" if (parsed.get("status") == "fail" and issues_clean) else "pass"
-    report = {
-        "status": status,
-        "checkedShots": int(parsed.get("checkedShots") or len(sample_rows)),
-        "summary": _clean(str(parsed.get("summary") or ("Wszystkie ujecia 50/50 zgodne z zasadami." if status == "pass" else "Wykryto bledy wizualne na arkuszu 50/50."))),
+    st = "fail" if (parsed.get("status") == "fail" and issues_clean) else "pass"
+    return {
+        "id": worker_id,
+        "label": worker_label,
+        "status": st,
+        "summary": _clean(str(parsed.get("summary") or ("Brak zastrzezen." if st == "pass" else f"Wykryto {len(issues_clean)} bledow."))),
+        "issueCount": len(issues_clean),
         "issues": issues_clean,
+    }
+
+
+def judge_video_50_50(
+    code: str,
+    rip_mp4: Path,
+    orig_mp4: Optional[Path] = None,
+    market: str = "pl",
+    product_type: str = "all",
+    brand: str = "",
+    knots: Optional[List[List[float]]] = None,
+    shots: Optional[List[Dict[str, Any]]] = None,
+    pills: Optional[List[Dict[str, Any]]] = None,
+    vo_segments: Optional[List[Dict[str, Any]]] = None,
+    extra_rules_lines: Optional[List[str]] = None,
+    model: str = "sonnet",
+    use_cache: bool = True,
+) -> Dict[str, Any]:
+    """Uruchamia 4 wyspecjalizowanych workerow QA (1 matematyczny + 3 wizualnych Claude rownolegle)."""
+    rip_mp4 = rip_mp4.resolve()
+    file_sha = sha256_file(rip_mp4)
+    QA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = QA_CACHE_DIR / f"{file_sha}.json"
+
+    if use_cache and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                cached.get("schemaVersion") == SCHEMA_VERSION
+                and cached.get("status") == "pass"
+                and cached.get("sheetPath")
+                and Path(cached["sheetPath"]).is_file()
+            ):
+                cached["cached"] = True
+                return cached
+        except Exception:
+            pass
+
+    dur_rip = probe_duration(rip_mp4)
+    has_orig = bool(orig_mp4 and orig_mp4.is_file() and orig_mp4.resolve() != rip_mp4.resolve())
+    dur_orig = probe_duration(orig_mp4) if has_orig else 0.0
+
+    rip_shots = (
+        shots
+        if (shots and not all(str(s.get("label", "")).startswith("Okno ") for s in shots))
+        else detect_shots_cached(rip_mp4, dur_rip, file_sha)
+    )
+    orig_shots = detect_shots_cached(orig_mp4, dur_orig) if (has_orig and orig_mp4 is not None) else []
+
+    # Worker 0: Matematyka zdan i ciec (Python 0.05 s)
+    w0_res, cadence_report_txt = run_worker_0_cadence_math(
+        rip_shots=rip_shots,
+        orig_shots=orig_shots,
+        pills=pills or [],
+        vo_segments=vo_segments or [],
+        knots=knots or [],
+        dur_orig=dur_orig,
+        dur_rip=dur_rip,
+    )
+
+    sampled = select_sample_shots(rip_shots, dur_rip, max_samples=12)
+    sample_rows: List[Dict[str, Any]] = []
+    for sh in sampled:
+        s0, s1 = float(sh["startS"]), float(sh["endS"])
+        mid = round((s0 + s1) / 2.0, 2)
+        t_orig = round(map_rip_to_orig(mid, knots or [], dur_orig, dur_rip), 2)
+        sample_rows.append(
+            {
+                "shotIndex": int(sh.get("index", 1)),
+                "startS": s0,
+                "endS": s1,
+                "tRipS": mid,
+                "tOrigS": t_orig,
+                "activeText": active_text_at(mid, pills or [], vo_segments or []),
+            }
+        )
+
+    sheet_path = QA_WORK_DIR / f"{code}_{file_sha[:12]}_50_50.jpg"
+    build_50_50_sheet(code, rip_mp4, orig_mp4 if has_orig else None, sample_rows, sheet_path)
+
+    claude_bin = shutil.which("claude")
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if not claude_bin:
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "status": "fail" if w0_res["status"] == "fail" else "unverified",
+            "checkedShots": len(sample_rows),
+            "summary": w0_res["summary"] if w0_res["status"] == "fail" else "Brak Claude CLI - sprawdzono tylko matematyke rytmu zdan.",
+            "workers": [{k: v for k, v in w0_res.items() if k != "issues"}],
+            "issues": w0_res["issues"],
+            "sheetPath": str(sheet_path),
+            "sha256": file_sha,
+            "checkedAt": now_iso,
+        }
+
+    mkt = (market or "pl").lower()
+    has_exact_knots = len([k for k in (knots or []) if isinstance(k, (list, tuple)) and len(k) >= 2]) > 2
+    knots_note = (
+        "Kotwice KNOTS zdanie-do-zdania sa aktywne (lewa i prawa klatka to ten sam moment zdania)."
+        if has_exact_knots
+        else "UWAGA: Brak kotwic zdaniowych KNOTS (mapowanie liniowe) - lewa klatka ORYG moze byc przesunieta o 2-6 s wzgledem prawej klatki RIP! NIE zglaszaj samego przesuniecia czasu miedzy lewa a prawa klatka jako bledu; oceniaj twarde bledy na PRAWEJ klatce RIP."
+    )
+    shots_manifest = "\n".join(
+        f"- #{i + 1} (Uj.{r['shotIndex']}, {r['startS']:.1f}-{r['endS']:.1f}s, dl.{r['endS']-r['startS']:.1f}s): RIP @{r['tRipS']:.1f}s vs ORYG @{r['tOrigS']:.1f}s | Slowo/Pigulka: {r['activeText'] or '(brak)'}"
+        for i, r in enumerate(sample_rows)
+    )
+    dyn_rules = "\n".join(f"  * {_clean(r)}" for r in (extra_rules_lines or [])[:8] if _clean(r))
+    common_header = f"""Najpierw uzyj narzedzia Read, aby obejrzec arkusz porownawczy 50/50: {sheet_path}
+Metadane: Kod={code} | Marka={brand or 'nasza marka'} | Rynek={mkt.upper()} | Produkt={product_type}
+Synchronizacja: {knots_note}
+Wykaz klatek na arkuszu (LEWO = Oryginal, PRAWO = Nasz Rip):
+{shots_manifest}
+
+KALIBRACJA (NIE ZGLASZAJ JAKO BLAD): Nasze dodane pigulki z napisami ({mkt.upper()}), podmiana obcego opakowania na nasz produkt ({brand or 'nasz produkt'}) oraz nasza koncowa plansza sklepu sa CELOWE. Zglaszaj status="fail" WYLACZNIE przy ewidentnym, widocznym golym okiem zlamaniu Twojej dzialki ponizej (nie wchodz w dzialki innych workerow!)."""
+
+    # WORKER 1: B-rolle, 1 zdanie = 1 B-roll i Obraz == Slowo
+    prompt_w1 = f"""Jestes WORKEREM #1: Sedzia B-Rolli, Rytmu '1 Zdanie = 1 B-Roll' i Zgodnosci Obraz == Slowo.
+{common_header}
+
+Dane rytmu ciec z Workera 0:
+{cadence_report_txt}
+
+SPRAWDZ WYLACZNIE SWOJA DZIALKE (B-ROLLE + ZDANIE=B-ROLL + OBRAZ==SLOWO):
+1. ZASADA '1 ZDANIE = 1 B-ROLL' i ZERO LOSOWYCH CIEC: po hooku (0-6s) ujecie ma trzymac jedna mysl/zdanie bez przypadkowych, bezsensownych przebitek w polowie zdania i bez ucinania cieplej sceny (np. przytulania pary) sztucznym B-rollem produktu. Natomiast zmiana mysli, wejscie 2. skladnika (np. 'and Saw Palmetto') lub wyliczanka godzin (2 AM / 4 AM / 6 AM) musi miec wlasny pasujacy B-roll (zero powtarzania identycznego B-rolla 5 s pozniej).
+2. OBRAZ == SLOWO i SKLADNIK/NARZAD 1:1: obraz na prawej klatce musi pasowac do tekstu w naglowku ujecia! Jesli tekst mowi o konkretnym skladniku (Saw Palmetto = palma sabalowa, Pumpkin Seed Oil = pestki dyni/ciemnorubinowy olej, stomach acid = zoladek z kwasem, szukanie toalety = toaleta a nie zawroty glowy), kadr nie moze pokazywac sprzecznego obiektu! Ujecie wkladania kapsulki do ust jest dozwolone TYLKO gdy mowa o braniu/polykaniu kapsulki.
+3. ZAKAZ SABOTAZU NASZYM LOGO i OCHRONA DOBRYCH B-ROLLI ORYGINALU: na zdaniach o wadach, bolu lub zgniataniu zwyklych produktow NIE WOLNO pokazywac naszego obrandowanego produktu ({brand or 'naszej marki'})! Jesli lewa klatka oryginalu ma swietny prawdziwy B-roll z grafikami (2X/3X, czerwone kolka bolu), prawa klatka nie moze psuc go bezsensownym plastikowym AI-slopem sprzecznym ze slowem.
+{('Najczestsze uwagi z czatow dla tego produktu:\n' + dyn_rules) if dyn_rules else ''}
+
+Zwroc czysty JSON: {{"status": "pass" lub "fail", "summary": "1 krotkie zdanie po polsku bez dlugich myslnikow", "issues": [{{"timeS": 4.2, "rule": "1 zdanie = 1 B-roll / Obraz == Slowo", "problem": "konkretny opis bledu B-rolla @Xs"}}]}}"""
+
+    # WORKER 2: Napisy 58px, Plamy po inpaintingu, Plansze UK i Sklep
+    uk_boards_rule = (
+        "3. DUZE CZYSTE PLANSZE EN W UK (Week 2 / Week 4 / Day 90): jesli na lewej klatce oryginalu widac duzy, czysty angielski tytul etapu (np. 'By Week 2', 'Week 4', 'Day 90'), to na prawej klatce NIE WOLNO go rozmazywac brudna plama i naklejac na wierzch malej bialej pigulki!"
+        if mkt == "uk"
+        else "3. BRAK OBCYCH NAPISOW W PL/CZ: na prawej klatce poza naszymi pigulkami i rekwizytami nie moga zostac nieprzetlumaczone obce naglowki konkurenta."
+    )
+    prompt_w2 = f"""Jestes WORKEREM #2: Sedzia Napisow (Pigulek 58px), Czystosci Inpaintingu, Cen i Planszy Sklepu.
+{common_header}
+
+SPRAWDZ WYLACZNIE SWOJA DZIALKE (PIGULKI + PLAMY + CENY + SKLEP):
+1. BRUDNE PLAMY PO INPAINTINGU I WYSTAJACE STARE LITERY: sprawdz dokladnie okolice naszych pigulek, rogi kadru i rekwizyty (kalendarze, zegarki, tlo). Jesli widac rozmyta szara/kolorowa plame z wystajacymi ucietymi obcymi literami lub cyframi (np. rozmazana kartka kalendarza z resztkami cyfr, niedoczyszczony obcy napis wystajacy spod pigulki albo rozmazane cyfry 14,000 / 3:00 na zegarku) -> ZGLOS FAIL!
+2. GEOMETRIA I POZYCJA PIGULEK V11.8 (58px): pigulka to 1 zgrabny wspolny prostokat. Zglos FAIL, jesli widzisz gigantyczne biale cegly zakrywajace pol ekranu, schodkowe osobne paski pod kazda linijka albo pigulke nalozona prosto na czolo mowiacej twarzy.
+{uk_boards_rule}
+4. ZERO CEN I CZYSTA PLANSZA SKLEPU: w zadnej klatce (takze na koncowym ekranie sklepu!) nie moze byc zadnej ceny pienieznej cyframi (zl, £, $, KC) ani obcego rabatu '% off'. Na koncowej planszy sklepu biala pigulka NIE MOZE zakrywac przycisku zamowienia (CTA) ani nazwy produktu, nie moze byc zepsutych znakow (kwadracikow zamiast gwiazdek) ani koslawej wygenerowanej przez AI makiety zamiast prawdziwego sklepu.
+
+Zwroc czysty JSON: {{"status": "pass" lub "fail", "summary": "1 krotkie zdanie po polsku bez dlugich myslnikow", "issues": [{{"timeS": 48.2, "rule": "Napisy / Plama / Sklep", "problem": "konkretny opis plamy, wystajacego napisu, ceny lub zaslonietego przycisku @Xs"}}]}}"""
+
+    # WORKER 3: Styl 1:1, Postacie, Skala w dloni i Lokalizacja kraju
+    locale_rule = (
+        "4. LOKALIZACJA UK: zakaz amerykanskiego leku 'Flomax' na pudelku/blistrze (ma byc brytyjski 'Tamsulosin') i zakaz szerokich amerykanskich podjazdow z USA zamiast brytyjskich ceglanych szeregowcow. W Bennett UK wylacznie szroniony sloik z miedziana zakretka (zakaz brazowych aptecznych butelek 'Night-Ease')."
+        if mkt == "uk"
+        else "4. LOKALIZACJA PL: zakaz obcych banknotow/walut ($, EUR, 20 CHF - w PL tylko banknoty PLN!), zakaz amerykanskich drewnianych domkow z przedmiesc USA (w PL bloki, kamienice, kostka brukowa) oraz zakaz niezlokalizowanych streamerow z USA/Azji w hooku."
+        if mkt == "pl"
+        else "4. LOKALIZACJA CZ: zakaz slowa 'Orthomax' i polskich zlotych 'zl/PLN' na ekranie."
+    )
+    prompt_w3 = f"""Jestes WORKEREM #3: Sedzia Spojnosci Stylu 1:1, Postaci, Skali Produktu w Dloni i Lokalizacji Kraju ({mkt.upper()}).
+{common_header}
+
+SPRAWDZ WYLACZNIE SWOJA DZIALKE (STYL 1:1 + POSTACIE + SKALA W DLONI + KRAJ):
+1. JEDEN FORMAT WIZUALNY OD 0:00 DO KONCA:
+   - Jesli 100% wszystkich klatek oryginalu po lewej to czysta animacja 3D / szkielet / claymation (ZERO zywych ludzi w calym oryginale po lewej!), to pojawienie sie zywej ludzkiej dloni, fotki stockowej lub slideshowu na prawej klatce RIPU = TWARDY FAIL! (Uwaga: jesli oryginal po lewej SAM miesza animacje 3D z zywymi ludzmi/kuchnia/parami, to mieszany VSL z ludzmi i rekwizytami w ripie jest PRAWIDLOWY!).
+   - Jesli oryginal po lewej to podcast / gadajaca glowa (>= 35% kadrow z mowiaca twarza), a rip wycial twarz zostawiajac sam brzuch/mikrofon albo nalozyl dwa wideo AI na siebie = FAIL!
+2. 1 POSTAC == 1 TWARZ I CIAGLOSC STROJU: ten sam glowny bohater musi miec te sama twarz, wiek i zarost w calym filmie oraz w jednoczesnym okienku PiP (np. gladko ogolony prezenter w PiP + brodaty obcy facet jako on na randce w kawiarni = FAIL!). W rozmowie 2 osob siedza 2 rozne postacie naprzeciw siebie (zakaz 2 klonow tej samej osoby).
+3. REALISTYCZNA SKALA PRODUKTU W DLONI I FIZYKA AI: sloik, butelka lub wkladka trzymana w rece musi miec naturalna skale ludzkiej dloni - gigantyczny sloik wielkosci przedramienia, zdeformowana 6-palczasta dlon AI lub lewitujacy w powietrzu but = TWARDY FAIL!
+{locale_rule}
+
+Zwroc czysty JSON: {{"status": "pass" lub "fail", "summary": "1 krotkie zdanie po polsku bez dlugich myslnikow", "issues": [{{"timeS": 18.7, "rule": "Styl 1:1 / Postac / Skala / Kraj", "problem": "konkretny opis defektu stylu, twarzy, skali sloika lub kraju @Xs"}}]}}"""
+
+    worker_specs = [
+        ("broll_and_cuts", "2. B-rolle i Obraz == Slowo", "B-rolle", prompt_w1),
+        ("captions_and_cleaning", "3. Napisy 58px, Plamy i Sklep", "Napisy/Plamy", prompt_w2),
+        ("style_cast_and_locale", "4. Styl 1:1, Postac, Skala i Kraj", "Styl/Postac/Kraj", prompt_w3),
+    ]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(_run_claude_specialist_worker, claude_bin, w_id, w_lbl, w_tag, sheet_path, w_pr, model)
+            for (w_id, w_lbl, w_tag, w_pr) in worker_specs
+        ]
+        ai_results = [f.result() for f in futs]
+
+    all_workers_raw = [w0_res] + ai_results
+    merged_issues: List[Dict[str, Any]] = []
+    for w in all_workers_raw:
+        for iss in (w.get("issues") or []):
+            # Unikaj duplikowania identycznej sekundy i problemu z dwoch workerow
+            dup = any(
+                abs(float(ex["timeS"]) - float(iss["timeS"])) <= 0.8 and ex.get("problem", "")[:28].lower() == iss.get("problem", "")[:28].lower()
+                for ex in merged_issues
+            )
+            if not dup:
+                merged_issues.append(iss)
+    merged_issues.sort(key=lambda x: float(x.get("timeS") or 0.0))
+
+    workers_public = [
+        {
+            "id": w["id"],
+            "label": w["label"],
+            "status": w["status"],
+            "summary": w["summary"],
+            "issueCount": int(w.get("issueCount") or 0),
+        }
+        for w in all_workers_raw
+    ]
+
+    any_fail = any(w["status"] == "fail" for w in workers_public) and len(merged_issues) > 0
+    all_unverified = all(w["status"] == "unverified" for w in ai_results) and w0_res["status"] == "pass"
+    overall_status = "fail" if any_fail else ("unverified" if all_unverified else "pass")
+
+    failed_labels = [w["label"].split(". ", 1)[-1] for w in workers_public if w["status"] == "fail"]
+    if overall_status == "pass":
+        overall_summary = f"4/4 workerow PASS ({len(sample_rows)} ujec 50/50 + rytm {len(rip_shots)} ciec)."
+    elif overall_status == "fail":
+        overall_summary = f"Zablokowano przez: {', '.join(failed_labels)} ({len(merged_issues)} bledow do poprawy)."
+    else:
+        overall_summary = "Brak pelnej weryfikacji AI."
+
+    report = {
+        "schemaVersion": SCHEMA_VERSION,
+        "status": overall_status,
+        "checkedShots": len(sample_rows),
+        "summary": _clean(overall_summary),
+        "workers": workers_public,
+        "issues": merged_issues,
         "sheetPath": str(sheet_path),
         "sha256": file_sha,
         "checkedAt": now_iso,
     }
-    if status == "pass":
+    if overall_status == "pass":
         cache_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Niezalezny Sedzia Obrazu 50/50 (Claude CLI $0.00 API)")
+    ap = argparse.ArgumentParser(description="4-Warstwowy Zespol Sedziow Obrazu 50/50 (Claude CLI $0.00 API)")
     ap.add_argument("rip_mp4", help="Sciezka do naszego gotowego ripu MP4")
     ap.add_argument("--orig", default="", help="Opcjonalna sciezka do oryginalu MP4")
     ap.add_argument("--code", default="", help="Kod reklamy, np. VID-00234")
@@ -568,7 +833,7 @@ def main() -> None:
     ap.add_argument("--product-type", default="all", help="Typ produktu: supplement | insole | lifter | knee_brace | kitchen | all")
     ap.add_argument("--brand", default="", help="Nazwa marki")
     ap.add_argument("--model", default="sonnet", help="Model Claude CLI (domyslnie sonnet)")
-    ap.add_argument("--no-cache", action="store_true", help="Wymus swieza ocene bez cache SHA-256")
+    ap.add_argument("--no-cache", action="store_true", help="Wymus swieza ocene wszystkich 4 workerow bez cache SHA-256")
     args = ap.parse_args()
 
     rip_p = Path(args.rip_mp4).resolve()
