@@ -925,7 +925,7 @@ Zwroc czysty JSON: {{"status": "pass" lub "fail", "summary": "1 krotkie zdanie p
 
 SPRAWDZ WYLACZNIE SWOJA DZIALKE (PIGULKI + PLAMY + CENY + SKLEP):
 1. BRUDNE PLAMY PO INPAINTINGU I WYSTAJACE STARE LITERY: sprawdz dokladnie okolice naszych pigulek, rogi kadru i rekwizyty (kalendarze, zegarki, tlo). Jesli widac rozmyta szara/kolorowa plame z wystajacymi ucietymi obcymi literami lub cyframi (np. rozmazana kartka kalendarza z resztkami cyfr, niedoczyszczony obcy napis wystajacy spod pigulki albo rozmazane cyfry 14,000 / 3:00 na zegarku) -> ZGLOS FAIL!
-2. GEOMETRIA I POZYCJA PIGULEK V11.8 (58px): pigulka to 1 zgrabny wspolny prostokat. Zglos FAIL, jesli widzisz gigantyczne biale cegly zakrywajace pol ekranu, schodkowe osobne paski pod kazda linijka albo pigulke nalozona prosto na czolo mowiacej twarzy.
+2. GEOMETRIA, STALA WYSOKOSC Y I BRAK MARTWEGO KARAOKE W PIGULKACH V11.8 (58-60px): pigulka to 1 zgrabny wspolny prostokat na jednej spojnej wysokosci Y w filmie. Zglos FAIL, jesli widzisz gigantyczne biale cegly zakrywajace pol ekranu, schodkowe osobne paski pod kazda linijka, chaotyczne skakanie napisow gora-dol miedzy ujeciami, pigulke nalozona prosto na czolo mowiacej twarzy albo martwe kolorowe (np. fioletowe) podswietlenie stojace na losowym slowie zamiast czystej pigulki.
 {uk_boards_rule}
 4. ZERO CEN I CZYSTA PLANSZA SKLEPU: w zadnej klatce (takze na koncowym ekranie sklepu!) nie moze byc zadnej ceny pienieznej cyframi (zl, £, $, KC) ani obcego rabatu '% off'. Na koncowej planszy sklepu pigulka NIE MOZE zakrywac przycisku zamowienia (CTA) ani nazwy produktu, nie moze byc zepsutych znakow (kwadracikow zamiast gwiazdek) ani koslawej wygenerowanej przez AI makiety zamiast prawdziwego sklepu.
 

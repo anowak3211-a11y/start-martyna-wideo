@@ -1282,6 +1282,406 @@ def cmd_seed_5(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_scripts_json_in_folder(folder: Path, explicit_path: str = "") -> Optional[Path]:
+    if explicit_path:
+        p = Path(explicit_path)
+        if not p.is_absolute():
+            p = folder / p
+        if p.is_file():
+            return p.resolve()
+    for cand in (
+        folder / "00_SKRYPTY" / "master_scripts.json",
+        folder / "00_SKRYPTY" / "scripts_draft.json",
+        folder / "master_scripts.json",
+        folder / "scripts_draft.json",
+        folder / "02_PRODUKCJA_SRC" / "scripts_v2.json",
+    ):
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def _find_orig_mp4_for_code(folder: Path, code: str, hint_path: str = "") -> Optional[Path]:
+    if hint_path:
+        hp = Path(hint_path)
+        if not hp.is_absolute():
+            hp = folder / hp
+        if hp.is_file():
+            return hp.resolve()
+    for cand in (
+        folder / "00_ORYGINALY_SWIPE" / f"{code}_orig.mp4",
+        folder / "00_ORYGINALY_SWIPE" / f"{code}.mp4",
+        folder / "00_ORYGINALY" / f"{code}_orig.mp4",
+        folder / "00_ORYGINALY" / f"{code}.mp4",
+    ):
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def cmd_push_scripts(args: argparse.Namespace) -> int:
+    """ETAP 1: Wrzuca same skrypty lektora, pigulki, copy Meta + oryginaly konkurenta na strone Studio 50/50 PRZED obrobka wideo."""
+    cfg = load_config()
+    api_base = (args.url or cfg["api_base"]).rstrip("/")
+    token = (args.token or cfg["token"]).strip()
+    if not token:
+        sys.stderr.write("[BLAD] Brak skonfigurowanego tokenu CLI Szekspira.\n")
+        return 2
+
+    folder = Path(args.folder).resolve()
+    if not folder.is_dir():
+        sys.stderr.write(f"[BLAD] Nie znaleziono folderu paczki: {folder}\n")
+        return 1
+
+    if "127.0.0.1:3105" in api_base or "localhost:3105" in api_base:
+        try:
+            import batch_autofix_orchestrator as orch
+
+            orch.ensure_local_dev_cli_token(token)
+        except Exception:
+            pass
+
+    ident = resolve_batch_identity(folder, args.slug, args.brand, args.market, args.title)
+    slug, brand, market, title, prod_type = ident["slug"], ident["brand"], ident["market"], ident["title"], ident["productType"]
+
+    scripts_json_p = _find_scripts_json_in_folder(folder, getattr(args, "scripts_json", ""))
+    if not scripts_json_p:
+        sys.stderr.write(
+            f"[BLAD] Nie znaleziono pliku skryptow JSON w {folder} (oczekiwano `00_SKRYPTY/master_scripts.json` lub `--scripts-json <plik>`).\n"
+        )
+        return 1
+
+    raw_cfg = json.loads(scripts_json_p.read_text(encoding="utf-8"))
+    if isinstance(raw_cfg, list):
+        videos_map = {str(x.get("code") or ""): x for x in raw_cfg if isinstance(x, dict) and x.get("code")}
+    elif isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("videos"), dict):
+        videos_map = raw_cfg["videos"]
+    elif isinstance(raw_cfg, dict):
+        videos_map = {k: v for k, v in raw_cfg.items() if isinstance(v, dict)}
+    else:
+        videos_map = {}
+
+    if not videos_map:
+        sys.stderr.write(f"[BLAD] Plik {scripts_json_p} nie zawiera zadnych pozycji skryptow.\n")
+        return 1
+
+    cache_file = CONFIG_FILE.parent / "media_cache.json"
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    media_cache: Dict[str, str] = {}
+    if cache_file.is_file():
+        try:
+            media_cache = json.loads(cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            media_cache = {}
+
+    items_out: List[Dict[str, Any]] = []
+    for raw_code, v in sorted(videos_map.items()):
+        code = str(raw_code).strip().upper()
+        if not code or not isinstance(v, dict):
+            continue
+        pills_list = [
+            _clean(p.get("text") if isinstance(p, dict) else p)
+            for p in (v.get("pills") or v.get("segments") or [])
+            if _clean(p.get("text") if isinstance(p, dict) else p)
+        ]
+        our_vo = _clean(
+            v.get("display_script")
+            or v.get("display")
+            or v.get("ourFullVoText")
+            or v.get("script")
+            or v.get("vo_script")
+            or " ".join(pills_list)
+        )
+        tts_txt = _clean(v.get("tts_script") or v.get("tts") or v.get("ttsText") or our_vo)
+        orig_txt = _clean(v.get("orig_script") or v.get("orig_text") or v.get("origFullText") or "")
+
+        lines_out: List[Dict[str, Any]] = []
+        if isinstance(v.get("lines"), list) and v["lines"]:
+            for idx, ln in enumerate(v["lines"]):
+                if isinstance(ln, dict):
+                    lines_out.append(
+                        {
+                            "index": int(ln.get("index") or (idx + 1)),
+                            **({"startOrigS": float(ln["startOrigS"])} if ln.get("startOrigS") is not None else {}),
+                            **({"endOrigS": float(ln["endOrigS"])} if ln.get("endOrigS") is not None else {}),
+                            "origText": _clean(ln.get("origText") or ln.get("orig") or ""),
+                            "ourVoText": _clean(ln.get("ourVoText") or ln.get("vo") or ln.get("text") or ""),
+                            "pillText": _clean(ln.get("pillText") or ln.get("pill") or ln.get("ourVoText") or ""),
+                            **({"shotNote": _clean(ln["shotNote"])} if ln.get("shotNote") else {}),
+                        }
+                    )
+        elif pills_list:
+            orig_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", orig_txt) if s.strip()] if orig_txt else []
+            for idx, pl in enumerate(pills_list):
+                lines_out.append(
+                    {
+                        "index": idx + 1,
+                        "origText": orig_sents[idx] if idx < len(orig_sents) else "",
+                        "ourVoText": pl,
+                        "pillText": pl,
+                    }
+                )
+
+        raw_copy = v.get("ad_copy") or v.get("adCopy") or {}
+        ad_copy = {
+            "primaryText": _clean(raw_copy.get("primaryText") or v.get("primary_text") or ""),
+            "headline": _clean(raw_copy.get("headline") or v.get("headline") or ""),
+            "description": _clean(raw_copy.get("description") or v.get("description") or ""),
+            "landingUrl": _clean(raw_copy.get("landingUrl") or v.get("landing_url") or ""),
+        }
+
+        orig_p = _find_orig_mp4_for_code(folder, code, str(v.get("orig_swipe") or ""))
+        orig_url = ""
+        dur_orig = 0.0
+        if orig_p and orig_p.is_file():
+            dur_orig = probe_duration_s(orig_p)
+            orig_url = upload_media_if_needed(
+                api_base,
+                token,
+                orig_p,
+                "video",
+                media_cache,
+                prefer_local_stream=bool(getattr(args, "local_fast", False)),
+            )
+
+        items_out.append(
+            {
+                "code": code,
+                **({"origMediaUrl": orig_url, "localOrigPath": str(orig_p), "durOrigS": dur_orig} if orig_url else {}),
+                "origFullText": orig_txt,
+                "ourFullVoText": our_vo,
+                "ttsText": tts_txt,
+                **({"lines": lines_out} if lines_out else {}),
+                **({"voiceId": str(v["voice_id"])} if v.get("voice_id") else {}),
+                "adCopy": ad_copy,
+            }
+        )
+
+    cache_file.write_text(json.dumps(media_cache, indent=2) + "\n", encoding="utf-8")
+
+    res = api_post_json(
+        api_base,
+        token,
+        "/api/video-review/cli",
+        {
+            "action": "push_scripts",
+            "slug": slug,
+            "title": title,
+            "brand": brand,
+            "market": market,
+            "productType": prod_type,
+            "localFolderHint": str(folder),
+            "forceOverwriteApproved": bool(getattr(args, "force", False)),
+            "items": items_out,
+        },
+        timeout=60,
+    )
+    register_batch_identity(folder, slug, title, brand, market, prod_type)
+    sk_dir = folder / "00_SKRYPTY"
+    sk_dir.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "slug": slug,
+        "api_base": api_base,
+        "scripts_json": str(scripts_json_p),
+        "codes": [x["code"] for x in items_out],
+        "pushed_at": time.time(),
+    }
+    (sk_dir / ".szekspir_scripts_pushed.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (folder / ".szekspir_batch.json").write_text(
+        json.dumps({"slug": slug, "title": title, "brand": brand, "market": market, "productType": prod_type}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    flagged = res.get("flaggedCodes") or []
+    if flagged:
+        print(f"[UWAGA DR] Wykryto flagi do sprawdzenia w skryptach: {', '.join(flagged)}")
+    print(f"[ETAP 1 GOTOWY] Wgrano {len(items_out)} skryptow przed obrobka wideo -> {api_base}/review/{slug}?stage=scripts")
+    return 0
+
+
+def cmd_pull_scripts(args: argparse.Namespace) -> int:
+    """ETAP 1B: Pobiera ze Studio 50/50 zatwierdzone przez Jakuba/Olke skrypty i opcjonalnie generuje Lektora WAV (`--build-vo`)."""
+    cfg = load_config()
+    api_base = (args.url or cfg["api_base"]).rstrip("/")
+    token = (args.token or cfg["token"]).strip()
+    if not token:
+        sys.stderr.write("[BLAD] Brak skonfigurowanego tokenu CLI Szekspira.\n")
+        return 2
+
+    folder = Path(args.folder).resolve()
+    if "127.0.0.1:3105" in api_base or "localhost:3105" in api_base:
+        try:
+            import batch_autofix_orchestrator as orch
+
+            orch.ensure_local_dev_cli_token(token)
+        except Exception:
+            pass
+
+    ident = resolve_batch_identity(folder, args.slug)
+    slug = ident["slug"]
+    res = api_post_json(api_base, token, "/api/video-review/cli", {"action": "pull_scripts", "slug": slug}, timeout=30)
+
+    approved_codes: List[str] = list(res.get("approvedCodes") or [])
+    unapproved: List[Dict[str, Any]] = list(res.get("unapprovedCodes") or [])
+    scripts_map: Dict[str, Any] = dict(res.get("scripts") or {})
+
+    sk_dir = folder / "00_SKRYPTY"
+    sk_dir.mkdir(parents=True, exist_ok=True)
+
+    # Naloz zatwierdzone w przegladarce teksty na lokalny master_scripts.json (zachowujac seed, voice_id, turns, anchors)
+    base_json_p = _find_scripts_json_in_folder(folder)
+    base_videos: Dict[str, Any] = {}
+    default_voice_id = ""
+    if base_json_p and base_json_p.is_file():
+        try:
+            bc = json.loads(base_json_p.read_text(encoding="utf-8"))
+            if isinstance(bc, dict):
+                default_voice_id = str(bc.get("default_voice_id") or "")
+                base_videos = bc.get("videos") if isinstance(bc.get("videos"), dict) else bc
+        except Exception:
+            base_videos = {}
+
+    merged_approved_videos: Dict[str, Any] = {}
+    built_shas: Dict[str, str] = {}
+    for code in approved_codes:
+        entry = scripts_map.get(code) or {}
+        sd = entry.get("scriptDraft") or {}
+        ad_copy = entry.get("adCopy") or {}
+        prev_v = dict(base_videos.get(code) or {}) if isinstance(base_videos.get(code), dict) else {}
+        lines = sd.get("lines") or []
+        pills = [_clean(ln.get("pillText") or ln.get("ourVoText")) for ln in lines if isinstance(ln, dict) and _clean(ln.get("pillText") or ln.get("ourVoText"))]
+        our_vo = _clean(sd.get("ourFullVoText") or " ".join(pills))
+        tts_vo = _clean(sd.get("ttsText") or our_vo)
+        prev_v.update(
+            {
+                "display_script": our_vo,
+                "tts_script": tts_vo,
+                **({"pills": pills} if pills else {}),
+                "ad_copy": ad_copy,
+                "approved_script_sha256": str(sd.get("approvedScriptSha256") or sd.get("scriptSha256") or ""),
+                "approved_script_version": int(sd.get("approvedScriptVersion") or sd.get("scriptVersion") or 1),
+            }
+        )
+        if sd.get("voiceId"):
+            prev_v["voice_id"] = sd["voiceId"]
+        merged_approved_videos[code] = prev_v
+        built_shas[code] = str(sd.get("approvedScriptSha256") or sd.get("scriptSha256") or "")
+
+    approved_out_p = sk_dir / "approved_scripts_from_studio.json"
+    approved_payload = {
+        "slug": slug,
+        "pulled_at": time.time(),
+        "all_approved": bool(res.get("allApproved")),
+        "approved_codes": approved_codes,
+        "unapproved_codes": unapproved,
+        **({"default_voice_id": default_voice_id} if default_voice_id else {}),
+        "videos": merged_approved_videos,
+    }
+    approved_out_p.write_text(json.dumps(approved_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if unapproved:
+        un_str = ", ".join(f"{u.get('code')} ({u.get('status')})" for u in unapproved)
+        print(f"[INFO] Skrypty czekajace jeszcze na akceptacje w Studio 50/50: {un_str}")
+
+    if getattr(args, "require_approved", False) and (not approved_codes or unapproved):
+        sys.stderr.write(
+            f"[BLOKADA ETAPU 1 (EXIT 2)] Nie wszystkie skrypty w paczce `{slug}` zostaly zatwierdzone przez Jakuba!\n"
+            f"Zatwierdz je najpierw na: {api_base}/review/{slug}?stage=scripts\n"
+        )
+        return 2
+
+    if getattr(args, "build_vo", False):
+        if not approved_codes:
+            sys.stderr.write(f"[BLOKADA ETAPU 1 (EXIT 2)] Brak zatwierdzonych skryptow do wygenerowania lektora WAV ({slug})!\n")
+            return 2
+        import build_dr_starter_pack as starter
+
+        mkt = (res.get("market") or ident["market"] or "pl").lower()
+        lang = getattr(args, "lang", "") or ("en" if mkt == "uk" else "cs" if mkt == "cz" else "pl")
+        os.environ["SZEKSPIR_STUDIO_VERIFIED"] = "1"
+        lock_p = starter.build_starter_pack(approved_out_p, folder, lang=lang)
+        api_post_json(
+            api_base,
+            token,
+            "/api/video-review/cli",
+            {"action": "mark_vo_built", "slug": slug, "builtShas": built_shas},
+            timeout=20,
+        )
+        print(f"[ETAP 1 DOMKNIETY] Wygenerowano Lektora WAV i zablokowano Starter Pack ({len(approved_codes)} filmow): {lock_p}")
+    else:
+        print(f"[OK] Pobrano {len(approved_codes)} zatwierdzonych skryptow do {approved_out_p}")
+    return 0
+
+
+def cmd_audit_notes(args: argparse.Namespace) -> int:
+    import batch_autofix_orchestrator as orch
+
+    cfg = load_config()
+    api_base = (args.url or cfg["api_base"]).rstrip("/")
+    token = (args.token or cfg["token"]).strip()
+    if not token:
+        sys.stderr.write("[BLAD] Brak skonfigurowanego tokenu CLI Szekspira.\n")
+        return 2
+
+    target = str(args.target or "").strip()
+    p_cand = Path(target)
+    if p_cand.is_dir():
+        ident = resolve_batch_identity(p_cand, args.slug)
+        slug = ident["slug"]
+        folder_hint = str(p_cand.resolve())
+    else:
+        slug = args.slug or target
+        loc_f = orch.resolve_local_folder_for_slug(slug)
+        folder_hint = str(loc_f) if loc_f else ""
+
+    if "127.0.0.1:3105" in api_base or "localhost:3105" in api_base:
+        orch.ensure_local_dev_cli_token(token)
+
+    snap = api_post_json(api_base, token, "/api/video-review/cli", {"action": "batch_notes_snapshot", "slug": slug}, timeout=25)
+    decisions = snap.get("decisions") or {}
+    to_fix = [c for c, d in sorted(decisions.items()) if isinstance(d, dict) and d.get("status") == "changes_requested"]
+    mode = "audit_and_fix" if getattr(args, "fix", False) else "audit_only"
+    claimed = {
+        "claimed": True,
+        "workspaceId": "owner",
+        "slug": slug,
+        "title": snap.get("title") or slug,
+        "brand": snap.get("brand") or "",
+        "market": snap.get("market") or "pl",
+        "productType": snap.get("productType") or "all",
+        "localFolderHint": snap.get("localFolderHint") or folder_hint,
+        "pins": snap.get("pins") or [],
+        "decisions": decisions,
+        "job": {"jobId": "", "mode": mode, "codes": to_fix},
+    }
+    mirrors: List[Tuple[str, str]] = []
+    if orch._is_local_studio_up() and api_base != orch.LOCAL_STUDIO_URL:
+        orch.ensure_local_dev_cli_token(token)
+        mirrors.append((orch.LOCAL_STUDIO_URL, token))
+    elif api_base == orch.LOCAL_STUDIO_URL and cfg["api_base"] != orch.LOCAL_STUDIO_URL:
+        mirrors.append((cfg["api_base"], token))
+
+    rc = orch.process_claimed_job(api_base, token, claimed, mirror_targets=mirrors)
+    print(f"[OK] Zakonczono {'audyt uwag + naprawe' if mode == 'audit_and_fix' else 'audyt uwag po batchu'} dla {slug} (exit={rc}).")
+    return rc
+
+
+def cmd_run_fix_worker(args: argparse.Namespace) -> int:
+    import batch_autofix_orchestrator as orch
+
+    if getattr(args, "once", False):
+        ran = orch.poll_once_and_process(args.url, args.token)
+        print("[OK] Wykonano 1 zadanie z kolejki." if ran else "[OK] Kolejka pusta.")
+        return 0
+    print("[START] Worker kolejki `Popraw zaznaczone` nasluchuje w tle ($0.00 API)...")
+    while True:
+        try:
+            orch.poll_once_and_process(args.url, args.token)
+        except Exception as exc:
+            sys.stderr.write(f"[WARN] Blad petli kolejki: {exc}\n")
+        time.sleep(6.0)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Szekspir Studio 50/50 CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1330,6 +1730,39 @@ def main() -> None:
     p_seed_all.add_argument("--token", default="")
     p_seed_all.add_argument("--local-fast", action="store_true")
 
+    p_push_scr = sub.add_parser("push-scripts", help="ETAP 1: Wgraj same skrypty, pigulki, copy Meta i oryginaly przed obrobka wideo")
+    p_push_scr.add_argument("folder")
+    p_push_scr.add_argument("--scripts-json", default="", help="Opcjonalna sciezka do pliku JSON ze skryptami")
+    p_push_scr.add_argument("--slug", default="")
+    p_push_scr.add_argument("--title", default="")
+    p_push_scr.add_argument("--brand", default="")
+    p_push_scr.add_argument("--market", default="")
+    p_push_scr.add_argument("--url", default="")
+    p_push_scr.add_argument("--token", default="")
+    p_push_scr.add_argument("--local-fast", action="store_true")
+    p_push_scr.add_argument("--force", action="store_true", help="Nadpisz nawet wczesniej zatwierdzone skrypty")
+
+    p_pull_scr = sub.add_parser("pull-scripts", help="ETAP 1B: Pobierz zatwierdzone skrypty ze Studio 50/50 i opcjonalnie zbuduj Lektora WAV")
+    p_pull_scr.add_argument("folder")
+    p_pull_scr.add_argument("--slug", default="")
+    p_pull_scr.add_argument("--lang", default="", choices=("", "pl", "en", "cs"))
+    p_pull_scr.add_argument("--require-approved", action="store_true", help="Zakoncz z exit 2 jesli jakikolwiek skrypt nie ma akceptacji")
+    p_pull_scr.add_argument("--build-vo", action="store_true", help="Od razu wygeneruj nagrania Lektora WAV i zablokuj Starter Pack")
+    p_pull_scr.add_argument("--url", default="")
+    p_pull_scr.add_argument("--token", default="")
+
+    p_audit = sub.add_parser("audit-notes", help="Audyt 500 wszystkich uwag Jakuba z batcha + zapis nowych zasad do pamieci (+ opcjonalnie --fix)")
+    p_audit.add_argument("target", help="Sciezka do folderu paczki albo slug paczki")
+    p_audit.add_argument("--slug", default="")
+    p_audit.add_argument("--fix", action="store_true", help="Po audycie napraw od razu zaznaczone filmy i wgraj v2")
+    p_audit.add_argument("--url", default="")
+    p_audit.add_argument("--token", default="")
+
+    p_worker = sub.add_parser("run-fix-worker", help="Slucha przycisku `Popraw zaznaczone` ze strony Studio 50/50")
+    p_worker.add_argument("--once", action="store_true")
+    p_worker.add_argument("--url", default="")
+    p_worker.add_argument("--token", default="")
+
     args = ap.parse_args()
     if args.cmd == "configure":
         save_config(args.url, args.token)
@@ -1343,6 +1776,14 @@ def main() -> None:
         sys.exit(cmd_push_masters(args))
     if args.cmd in ("seed-5-batches", "seed-all-batches"):
         sys.exit(cmd_seed_5(args))
+    if args.cmd == "push-scripts":
+        sys.exit(cmd_push_scripts(args))
+    if args.cmd == "pull-scripts":
+        sys.exit(cmd_pull_scripts(args))
+    if args.cmd == "audit-notes":
+        sys.exit(cmd_audit_notes(args))
+    if args.cmd == "run-fix-worker":
+        sys.exit(cmd_run_fix_worker(args))
 
 
 if __name__ == "__main__":
