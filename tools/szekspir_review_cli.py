@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -31,10 +32,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 _FFMPEG_SINGLE_LOCK = threading.Lock()
+_FFMPEG_OS_LOCK_PATH = Path("/tmp/szekspir_single_ffmpeg.lock")
 _CLOUD_PROXY_DIR = Path("/tmp/szekspir_cloud_proxies")
 
 CONFIG_FILE = Path.home() / ".config/szekspir_review/config.json"
 BATCH_REGISTRY_FILE = Path.home() / ".config/szekspir_review/batch_registry.json"
+PUSHED_SHAS_FILE = Path.home() / ".config/szekspir_review/pushed_shas.json"
+QA_ATTEMPTS_FILE = Path.home() / ".config/szekspir_review/visual_qa_attempts.json"
 DEFAULT_API_BASE = "https://szekspir.vercel.app"
 
 KNOWN_DESKTOP_BATCHES: List[Tuple[str, str, str, str, str]] = [
@@ -260,47 +264,56 @@ def _prepare_cloud_video_bytes(file_path: Path, digest: str) -> bytes:
     if proxy_p.is_file() and proxy_p.stat().st_size > 10000:
         return proxy_p.read_bytes()
     with _FFMPEG_SINGLE_LOCK:
-        if proxy_p.is_file() and proxy_p.stat().st_size > 10000:
-            return proxy_p.read_bytes()
-        tmp_p = _CLOUD_PROXY_DIR / f"{digest[:24]}.tmp.mp4"
-        for ff in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"):
+        _FFMPEG_OS_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(_FFMPEG_OS_LOCK_PATH, "w", encoding="utf-8") as _os_lf:
+            fcntl.flock(_os_lf.fileno(), fcntl.LOCK_EX)
             try:
-                subprocess.run(
-                    [
-                        ff,
-                        "-y",
-                        "-i",
-                        str(file_path),
-                        "-vf",
-                        "scale='min(720,iw)':-2",
-                        "-c:v",
-                        "h264_videotoolbox",
-                        "-b:v",
-                        "2100k",
-                        "-maxrate",
-                        "2800k",
-                        "-bufsize",
-                        "4200k",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "128k",
-                        "-movflags",
-                        "+faststart",
-                        str(tmp_p),
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=90,
-                )
-                if tmp_p.is_file() and tmp_p.stat().st_size > 10000:
-                    tmp_p.replace(proxy_p)
+                if proxy_p.is_file() and proxy_p.stat().st_size > 10000:
                     return proxy_p.read_bytes()
-            except Exception:
-                continue
+                tmp_p = _CLOUD_PROXY_DIR / f"{digest[:24]}.tmp.mp4"
+                for ff in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"):
+                    try:
+                        subprocess.run(
+                            [
+                                ff,
+                                "-y",
+                                "-i",
+                                str(file_path),
+                                "-vf",
+                                "scale='min(720,iw)':-2",
+                                "-c:v",
+                                "h264_videotoolbox",
+                                "-b:v",
+                                "2100k",
+                                "-maxrate",
+                                "2800k",
+                                "-bufsize",
+                                "4200k",
+                                "-pix_fmt",
+                                "yuv420p",
+                                "-c:a",
+                                "aac",
+                                "-b:a",
+                                "128k",
+                                "-movflags",
+                                "+faststart",
+                                str(tmp_p),
+                            ],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=90,
+                        )
+                        if tmp_p.is_file() and tmp_p.stat().st_size > 10000:
+                            tmp_p.replace(proxy_p)
+                            return proxy_p.read_bytes()
+                    except Exception:
+                        continue
+            finally:
+                try:
+                    fcntl.flock(_os_lf.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
     return file_path.read_bytes()
 
 
@@ -634,6 +647,67 @@ def discover_batch_items(folder: Path) -> List[Dict[str, Any]]:
     return items
 
 
+def _fetch_live_judge_rules(api_base: str, token: str, market: str, prod_type: str) -> List[str]:
+    """Pobiera z Mozgu Zasad Szekspira najczesciej lamane zasady dla danego rynku i produktu."""
+    try:
+        res = api_post_json(api_base, token, "/api/video-review/cli", {"action": "canon_rules"}, timeout=8)
+        rules = res.get("rules") or []
+        mkt = (market or "all").lower()
+        pt = (prod_type or "all").lower()
+        filtered = [
+            r
+            for r in rules
+            if isinstance(r, dict)
+            and (r.get("market") in (None, "", "all", mkt))
+            and (r.get("productType") in (None, "", "all", pt))
+        ]
+        filtered.sort(key=lambda r: (int(r.get("hitCount") or 0), 1 if r.get("severity") == "critical" else 0), reverse=True)
+        out: List[str] = []
+        for r in filtered[:8]:
+            title = _clean(str(r.get("title") or r.get("id") or ""))
+            bad = _clean(str(r.get("badExample") or r.get("text") or ""))[:140]
+            hits = int(r.get("hitCount") or 0)
+            out.append(f"{title}{' (x' + str(hits) + ')' if hits else ''}: ZLE = {bad}")
+        return out
+    except Exception:
+        return []
+
+
+def _record_failed_qa_attempt(key: str, sha: str) -> int:
+    """Zlicza kolejne rozne próby (rozne SHA-256) tego samego kodu w ciagu 3 godzin."""
+    QA_ATTEMPTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    data: Dict[str, Any] = {}
+    if QA_ATTEMPTS_FILE.is_file():
+        try:
+            data = json.loads(QA_ATTEMPTS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    now = time.time()
+    rec = data.get(key) if isinstance(data.get(key), dict) else {"shas": [], "ts": now}
+    if now - float(rec.get("ts") or 0) > 10800:
+        rec = {"shas": [], "ts": now}
+    shas = list(rec.get("shas") or [])
+    if sha not in shas:
+        shas.append(sha)
+    rec["shas"] = shas[-5:]
+    rec["ts"] = now
+    data[key] = rec
+    QA_ATTEMPTS_FILE.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return len(rec["shas"])
+
+
+def _clear_qa_attempts(key: str) -> None:
+    if not QA_ATTEMPTS_FILE.is_file():
+        return
+    try:
+        data = json.loads(QA_ATTEMPTS_FILE.read_text(encoding="utf-8"))
+        if key in data:
+            del data[key]
+            QA_ATTEMPTS_FILE.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def cmd_push(args: argparse.Namespace) -> int:
     cfg = load_config()
     api_base = (args.url or cfg["api_base"]).rstrip("/")
@@ -651,6 +725,13 @@ def cmd_push(args: argparse.Namespace) -> int:
         sys.stderr.write(f"[BLAD] Brak gotowych filmow MP4 w {folder}\n")
         return 1
 
+    explicit_codes = {c.strip().upper() for c in str(getattr(args, "codes", "") or "").split(",") if c.strip()}
+    if explicit_codes:
+        discovered = [it for it in discovered if it["code"].upper() in explicit_codes]
+        if not discovered:
+            sys.stderr.write(f"[BLAD] Nie znaleziono podanych kodow ({explicit_codes}) w {folder}\n")
+            return 1
+
     cache_file = CONFIG_FILE.parent / "media_cache.json"
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     media_cache: Dict[str, str] = {}
@@ -659,6 +740,119 @@ def cmd_push(args: argparse.Namespace) -> int:
             media_cache = json.loads(cache_file.read_text(encoding="utf-8"))
         except Exception:
             media_cache = {}
+
+    pushed_shas: Dict[str, str] = {}
+    if PUSHED_SHAS_FILE.is_file():
+        try:
+            pushed_shas = json.loads(PUSHED_SHAS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pushed_shas = {}
+
+    # Sprawdz zatwierdzone kody (zablokowanych SHA-256 nigdy nie blokujemy ponownie)
+    approved_shas: Dict[str, str] = {}
+    local_dec = folder / "review_decisions.json"
+    if local_dec.is_file():
+        try:
+            dec_obj = json.loads(local_dec.read_text(encoding="utf-8"))
+            for c_k, d_v in (dec_obj.get("items") or {}).items():
+                if isinstance(d_v, dict) and d_v.get("status") == "approved" and d_v.get("approvedSha256"):
+                    approved_shas[c_k] = str(d_v["approvedSha256"])
+        except Exception:
+            pass
+
+    skip_vqa = bool(getattr(args, "skip_visual_qa", False))
+    allow_qa_warn = bool(getattr(args, "allow_qa_warn", False))
+    visual_qa_by_code: Dict[str, Dict[str, Any]] = {}
+
+    if not skip_vqa:
+        try:
+            here_dir = str(Path(__file__).resolve().parent)
+            if here_dir not in sys.path:
+                sys.path.insert(0, here_dir)
+            import visual_qa_judge as vqa  # type: ignore
+        except Exception as imp_err:
+            vqa = None  # type: ignore
+            sys.stderr.write(f"[WARN] Nie udalo sie zaladowac visual_qa_judge.py: {imp_err}\n")
+
+        if vqa is not None:
+            to_judge = [
+                it
+                for it in discovered
+                if bool(explicit_codes) or pushed_shas.get(f"{slug}:{it['code']}") != it["sha256"]
+            ]
+            live_rules = _fetch_live_judge_rules(api_base, token, market, prod_type) if to_judge else []
+            blocked_failures: List[Tuple[str, Dict[str, Any]]] = []
+
+            for it in to_judge:
+                code = it["code"]
+                sha = it["sha256"]
+                attempt_key = f"{slug}:{code}"
+                if approved_shas.get(code) == sha:
+                    visual_qa_by_code[code] = {
+                        "status": "pass",
+                        "checkedShots": len((it.get("timeline") or {}).get("shots") or []),
+                        "summary": "Zatwierdzony przez Jakuba (zablokowany SHA-256).",
+                        "issues": [],
+                        "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                    continue
+
+                print(f"  [SEDZIA OBRAZU 50/50] Sprawdzam {code} klatka po klatce z oryginalem ($0.00 API)...", flush=True)
+                tl = it.get("timeline") or {}
+                rep = vqa.judge_video_50_50(
+                    code=code,
+                    rip_mp4=it["rip_path"],
+                    orig_mp4=it["orig_path"],
+                    market=market,
+                    product_type=prod_type,
+                    brand=brand,
+                    knots=it.get("knots"),
+                    shots=tl.get("shots"),
+                    pills=tl.get("pills"),
+                    vo_segments=tl.get("voSegments"),
+                    extra_rules_lines=live_rules,
+                )
+                sheet_p = Path(str(rep.get("sheetPath") or "")) if rep.get("sheetPath") else None
+                if rep.get("status") == "fail":
+                    n_try = _record_failed_qa_attempt(attempt_key, sha)
+                    if not allow_qa_warn and n_try <= 2:
+                        blocked_failures.append((code, rep))
+                        continue
+                    # 3. rozna proba (lub jawny --allow-qa-warn): przepusc z pomaranczowym alarmem na /review
+                    sheet_url = upload_media_if_needed(api_base, token, sheet_p, "image", media_cache, prefer_local_stream=args.local_fast) if (sheet_p and sheet_p.is_file()) else ""
+                    visual_qa_by_code[code] = {
+                        "status": "warn",
+                        "checkedShots": int(rep.get("checkedShots") or 0),
+                        "summary": _clean(str(rep.get("summary") or "")),
+                        "issues": rep.get("issues") or [],
+                        "sheetUrl": sheet_url,
+                        "checkedAt": str(rep.get("checkedAt") or ""),
+                    }
+                else:
+                    _clear_qa_attempts(attempt_key)
+                    sheet_url = upload_media_if_needed(api_base, token, sheet_p, "image", media_cache, prefer_local_stream=args.local_fast) if (sheet_p and sheet_p.is_file()) else ""
+                    visual_qa_by_code[code] = {
+                        "status": "pass" if rep.get("status") == "pass" else "unverified",
+                        "checkedShots": int(rep.get("checkedShots") or 0),
+                        "summary": _clean(str(rep.get("summary") or "")),
+                        "issues": [],
+                        "sheetUrl": sheet_url,
+                        "checkedAt": str(rep.get("checkedAt") or ""),
+                    }
+                    print(f"    -> [PASS] {code}: {visual_qa_by_code[code]['summary']}", flush=True)
+
+            if blocked_failures:
+                cache_file.write_text(json.dumps(media_cache, indent=2) + "\n", encoding="utf-8")
+                sys.stderr.write("\n====================================================================\n")
+                sys.stderr.write("[BLOKADA SEDZIEGO OBRAZU 50/50 (EXIT 2) - POPRAW ZANIM WYSLESZ NA STRONE]\n")
+                for b_code, b_rep in blocked_failures:
+                    sys.stderr.write(f"\n* {b_code}: {b_rep.get('summary')}\n")
+                    sys.stderr.write(f"  Arkusz 50/50: {b_rep.get('sheetPath')}\n")
+                    for iss in (b_rep.get("issues") or []):
+                        sys.stderr.write(f"  - @{float(iss.get('timeS') or 0):.1f}s [{iss.get('rule')}]: {iss.get('problem')}\n")
+                sys.stderr.write("\nPopraw powyzsze ujecia lokalnie (surgical_patch / patch_fast.py) i uruchom `push` ponownie.\n")
+                sys.stderr.write("====================================================================\n")
+                return 2
 
     is_localhost = "127.0.0.1" in api_base or "localhost" in api_base
     include_masters = bool(getattr(args, "include_masters", False))
@@ -680,7 +874,7 @@ def cmd_push(args: argparse.Namespace) -> int:
             if it["qa_path"]
             else ""
         )
-        return {
+        rec_out: Dict[str, Any] = {
             "code": code,
             "ripMediaUrl": rip_url,
             "masterMediaUrl": master_url,
@@ -697,6 +891,9 @@ def cmd_push(args: argparse.Namespace) -> int:
             "timeline": it["timeline"],
             "adCopy": it["ad_copy"],
         }
+        if code in visual_qa_by_code:
+            rec_out["visualQa"] = visual_qa_by_code[code]
+        return rec_out
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         payload_items = list(pool.map(_build_one, discovered))
@@ -717,6 +914,11 @@ def cmd_push(args: argparse.Namespace) -> int:
             "items": payload_items,
         },
     )
+    for it in discovered:
+        pushed_shas[f"{slug}:{it['code']}"] = it["sha256"]
+    PUSHED_SHAS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PUSHED_SHAS_FILE.write_text(json.dumps(pushed_shas, indent=2) + "\n", encoding="utf-8")
+
     register_batch_identity(folder, slug, title, brand, market, prod_type)
     review_url = f"{api_base}/review/{slug}"
     print(f"[SZEKSPIR STUDIO 50/50 OK] Wgrano {len(payload_items)} filmow -> {review_url}")
@@ -872,7 +1074,7 @@ def cmd_seed_5(args: argparse.Namespace) -> int:
         if not fp.is_dir():
             continue
         register_batch_identity(fp, slug, title, brand, market)
-        ns = argparse.Namespace(folder=folder_s, slug=slug, title=title, brand=brand, market=market, url=api_base, token=token, local_fast=args.local_fast, include_masters=False)
+        ns = argparse.Namespace(folder=folder_s, slug=slug, title=title, brand=brand, market=market, codes="", url=api_base, token=token, local_fast=args.local_fast, include_masters=False, skip_visual_qa=True, allow_qa_warn=False)
         cmd_push(ns)
 
         # Import active & historical pins from Chrome recovery DB
@@ -952,10 +1154,13 @@ def main() -> None:
     p_push.add_argument("--title", default="")
     p_push.add_argument("--brand", default="")
     p_push.add_argument("--market", default="")
+    p_push.add_argument("--codes", default="", help="Opcjonalnie tylko wybrane kody po przecinku, np. VID-00232,VID-00234")
     p_push.add_argument("--url", default="")
     p_push.add_argument("--token", default="")
     p_push.add_argument("--local-fast", action="store_true")
     p_push.add_argument("--include-masters", action="store_true")
+    p_push.add_argument("--skip-visual-qa", action="store_true", help="Tylko do masowego importu historycznych paczek")
+    p_push.add_argument("--allow-qa-warn", action="store_true", help="Wymus wyslanie z pomaranczowa flaga OSTRZEZENIE zamiast exit 2")
 
     p_mast = sub.add_parser("push-masters")
     p_mast.add_argument("folder")
