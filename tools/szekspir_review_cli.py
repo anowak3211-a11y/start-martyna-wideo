@@ -382,7 +382,7 @@ def upload_media_if_needed(
         return cache[cache_key]
 
     ext = file_path.suffix.lower().lstrip(".") or ("mp4" if kind == "video" else "jpg")
-    ctype = "video/mp4" if ext == "mp4" else ("image/png" if ext == "png" else "image/jpeg")
+    ctype = "video/mp4" if ext in ("mp4", "mov") else ("image/png" if ext == "png" else "image/webp" if ext == "webp" else "image/jpeg")
 
     # Cloud direct signed upload (checks `alreadyExists` BEFORE encoding, then uses fast hardware proxy or 1080p master via TUS!)
     if not is_localhost:
@@ -429,15 +429,25 @@ def upload_media_if_needed(
                     pass
                 cache[cache_key] = str(signed["url"])
                 return cache[cache_key]
-            except urllib.error.HTTPError as he:
-                if he.code == 409:
+            except (urllib.error.HTTPError, urllib.error.URLError, BrokenPipeError, TimeoutError) as he:
+                if isinstance(he, urllib.error.HTTPError) and he.code == 409:
                     cache[cache_key] = str(signed["url"])
                     return cache[cache_key]
                 if signed.get("endpoint") and signed.get("token"):
                     _tus_upload_supabase(signed, data, ctype)
                     cache[cache_key] = str(signed["url"])
                     return cache[cache_key]
-                raise
+                time.sleep(2.0)
+                put_req2 = urllib.request.Request(
+                    str(signed["signedUrl"]),
+                    data=data,
+                    headers={"Content-Type": ctype, "Content-Length": str(len(data))},
+                    method="PUT",
+                )
+                with urllib.request.urlopen(put_req2, timeout=240) as _:
+                    pass
+                cache[cache_key] = str(signed["url"])
+                return cache[cache_key]
 
     data = file_path.read_bytes()
     url = f"{api_base.rstrip('/')}/api/video-review/cli-upload?kind={kind}&ext={ext}&sha256={digest}&filename={urllib.parse.quote(file_path.name)}"

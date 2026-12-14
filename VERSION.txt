@@ -1,1 +1,1 @@
-V11.7 (2026-12-14 13:23) - Studio 50/50: auto-pobieranie MP4, czystych baz i referencji oraz wsparcie dialogow i filmow bez lektora
+V11.7 (2026-12-14 15:53) - Studio 50/50: odpornosc uploadu na uspienie i obsluga webp
