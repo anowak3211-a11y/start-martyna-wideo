@@ -1384,7 +1384,8 @@ def cmd_push_scripts(args: argparse.Namespace) -> int:
             for p in (v.get("pills") or v.get("segments") or [])
             if _clean(p.get("text") if isinstance(p, dict) else p)
         ]
-        our_vo = _clean(
+        is_silent = str(v.get("voice_id") or "").strip().upper() == "NONE"
+        our_vo = "" if is_silent else _clean(
             v.get("display_script")
             or v.get("display")
             or v.get("ourFullVoText")
@@ -1392,7 +1393,7 @@ def cmd_push_scripts(args: argparse.Namespace) -> int:
             or v.get("vo_script")
             or " ".join(pills_list)
         )
-        tts_txt = _clean(v.get("tts_script") or v.get("tts") or v.get("ttsText") or our_vo)
+        tts_txt = "" if is_silent else _clean(v.get("tts_script") or v.get("tts") or v.get("ttsText") or our_vo)
         orig_txt = _clean(v.get("orig_script") or v.get("orig_text") or v.get("origFullText") or "")
 
         lines_out: List[Dict[str, Any]] = []
@@ -1405,9 +1406,11 @@ def cmd_push_scripts(args: argparse.Namespace) -> int:
                             **({"startOrigS": float(ln["startOrigS"])} if ln.get("startOrigS") is not None else {}),
                             **({"endOrigS": float(ln["endOrigS"])} if ln.get("endOrigS") is not None else {}),
                             "origText": _clean(ln.get("origText") or ln.get("orig") or ""),
-                            "ourVoText": _clean(ln.get("ourVoText") or ln.get("vo") or ln.get("text") or ""),
+                            "ourVoText": "" if is_silent else _clean(ln.get("ourVoText") or ln.get("vo") or ln.get("text") or ""),
                             "pillText": _clean(ln.get("pillText") or ln.get("pill") or ln.get("ourVoText") or ""),
                             **({"shotNote": _clean(ln["shotNote"])} if ln.get("shotNote") else {}),
+                            **({"voiceId": _clean(ln["voiceId"])} if ln.get("voiceId") else {}),
+                            **({"speaker": _clean(ln["speaker"])} if ln.get("speaker") else {}),
                         }
                     )
         elif pills_list:
@@ -1457,6 +1460,18 @@ def cmd_push_scripts(args: argparse.Namespace) -> int:
             }
         )
 
+    extra_assets: Dict[str, str] = {}
+    if not bool(getattr(args, "local_fast", False)):
+        for extra_sub in ("_REF", "_CZYSTE_BAZY_CL", "_BROLL_STEALTHLIFT"):
+            ed = folder / extra_sub
+            if ed.is_dir():
+                for ef in sorted(ed.iterdir()):
+                    if ef.is_file() and not ef.name.startswith(".") and ef.suffix.lower() in (".mp4", ".mov", ".jpg", ".jpeg", ".png", ".webp"):
+                        kind = "video" if ef.suffix.lower() in (".mp4", ".mov") else "image"
+                        u = upload_media_if_needed(api_base, token, ef, kind, media_cache, prefer_local_stream=False)
+                        if u:
+                            extra_assets[f"{extra_sub}/{ef.name}"] = u
+
     cache_file.write_text(json.dumps(media_cache, indent=2) + "\n", encoding="utf-8")
 
     res = api_post_json(
@@ -1472,6 +1487,7 @@ def cmd_push_scripts(args: argparse.Namespace) -> int:
             "productType": prod_type,
             "localFolderHint": str(folder),
             "forceOverwriteApproved": bool(getattr(args, "force", False)),
+            **({"extraAssets": extra_assets} if extra_assets else {}),
             "items": items_out,
         },
         timeout=60,
@@ -1550,8 +1566,9 @@ def cmd_pull_scripts(args: argparse.Namespace) -> int:
         prev_v = dict(base_videos.get(code) or {}) if isinstance(base_videos.get(code), dict) else {}
         lines = sd.get("lines") or []
         pills = [_clean(ln.get("pillText") or ln.get("ourVoText")) for ln in lines if isinstance(ln, dict) and _clean(ln.get("pillText") or ln.get("ourVoText"))]
-        our_vo = _clean(sd.get("ourFullVoText") or " ".join(pills))
-        tts_vo = _clean(sd.get("ttsText") or our_vo)
+        is_sil_pull = str(sd.get("voiceId") or prev_v.get("voice_id") or "").strip().upper() == "NONE"
+        our_vo = "" if is_sil_pull else _clean(sd.get("ourFullVoText") or " ".join(pills))
+        tts_vo = "" if is_sil_pull else _clean(sd.get("ttsText") or our_vo)
         prev_v.update(
             {
                 "display_script": our_vo,
@@ -1590,16 +1607,67 @@ def cmd_pull_scripts(args: argparse.Namespace) -> int:
         )
         return 2
 
+    # Auto-pobieranie z chmury wszystkich oryginalow MP4 oraz czystych baz i referencji (_REF, _CZYSTE_BAZY_CL, _BROLL_STEALTHLIFT)
+    orig_out_dir = folder / "00_ORYGINALY_SWIPE"
+    orig_out_dir.mkdir(parents=True, exist_ok=True)
+    dl_count = 0
+    for code, entry in sorted(scripts_map.items()):
+        m_url = str((entry or {}).get("origMediaUrl") or "").strip()
+        dst_mp4 = orig_out_dir / f"{code}_orig.mp4"
+        if m_url.startswith("http") and (not dst_mp4.is_file() or dst_mp4.stat().st_size < 1024):
+            urllib.request.urlretrieve(m_url, str(dst_mp4))
+            dl_count += 1
+    extra_map = res.get("extraAssets") or {}
+    if isinstance(extra_map, dict):
+        for rel_k, a_url in sorted(extra_map.items()):
+            safe_rel = Path(str(rel_k)).as_posix().lstrip("/")
+            if ".." in safe_rel or not str(a_url).startswith("http"):
+                continue
+            dst_a = folder / safe_rel
+            if not dst_a.is_file() or dst_a.stat().st_size < 256:
+                dst_a.parent.mkdir(parents=True, exist_ok=True)
+                urllib.request.urlretrieve(str(a_url), str(dst_a))
+                dl_count += 1
+    if dl_count:
+        print(f"[OK] Pobrano automatycznie z chmury {dl_count} plikow wideo i referencji do {folder}")
+
     if getattr(args, "build_vo", False):
         if not approved_codes:
             sys.stderr.write(f"[BLOKADA ETAPU 1 (EXIT 2)] Brak zatwierdzonych skryptow do wygenerowania lektora WAV ({slug})!\n")
             return 2
-        import build_dr_starter_pack as starter
-
         mkt = (res.get("market") or ident["market"] or "pl").lower()
         lang = getattr(args, "lang", "") or ("en" if mkt == "uk" else "cs" if mkt == "cz" else "pl")
-        os.environ["SZEKSPIR_STUDIO_VERIFIED"] = "1"
-        lock_p = starter.build_starter_pack(approved_out_p, folder, lang=lang)
+        vo_dir = sk_dir / "vo"
+        vo_dir.mkdir(parents=True, exist_ok=True)
+        gen_py = Path(__file__).resolve().parent / "generate_vo_elevenlabs.py"
+        for code in approved_codes:
+            v_cfg = merged_approved_videos.get(code) or {}
+            vid = str(v_cfg.get("voice_id") or default_voice_id or "ATDYKq0ifCwKb9Q3kY4J").strip()
+            sd_lines = ((scripts_map.get(code) or {}).get("scriptDraft") or {}).get("lines") or []
+            if vid.upper() == "NONE" or not str(v_cfg.get("tts_script") or v_cfg.get("display_script") or "").strip():
+                (vo_dir / f"{code}_BEZ_LEKTORA.txt").write_text("Film bez lektora (tylko studyjny BGM + pigulki 58 px).\n", encoding="utf-8")
+                continue
+            out_wav = vo_dir / f"{code}_vo.wav"
+            spoken_lines = [ln for ln in sd_lines if isinstance(ln, dict) and str(ln.get("ourVoText") or "").strip()]
+            distinct_voices = {str(ln.get("voiceId") or vid).strip() for ln in spoken_lines}
+            if len(distinct_voices) > 1 and spoken_lines:
+                part_wavs: List[Path] = []
+                with tempfile.TemporaryDirectory(prefix=f"vo_{code}_") as td_vo:
+                    for idx_l, ln in enumerate(spoken_lines):
+                        l_txt = str(ln.get("ourVoText") or "").strip()
+                        l_vid = str(ln.get("voiceId") or vid).strip()
+                        tf = Path(td_vo) / f"t_{idx_l}.txt"
+                        wf = Path(td_vo) / f"t_{idx_l}.wav"
+                        tf.write_text(l_txt, encoding="utf-8")
+                        subprocess.run([sys.executable, str(gen_py), "--text-file", str(tf), "--out", str(wf), "--lang", lang, "--voice-id", l_vid], check=True)
+                        part_wavs.append(wf)
+                    concat_txt = Path(td_vo) / "concat.txt"
+                    concat_txt.write_text("".join(f"file '{pw}'\n" for pw in part_wavs), encoding="utf-8")
+                    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(out_wav)], check=True)
+            else:
+                txt_p = vo_dir / f"{code}_tts.txt"
+                txt_p.write_text(str(v_cfg.get("tts_script") or v_cfg.get("display_script") or ""), encoding="utf-8")
+                subprocess.run([sys.executable, str(gen_py), "--text-file", str(txt_p), "--out", str(out_wav), "--lang", lang, "--voice-id", vid], check=True)
         api_post_json(
             api_base,
             token,
@@ -1607,9 +1675,9 @@ def cmd_pull_scripts(args: argparse.Namespace) -> int:
             {"action": "mark_vo_built", "slug": slug, "builtShas": built_shas},
             timeout=20,
         )
-        print(f"[ETAP 1 DOMKNIETY] Wygenerowano Lektora WAV i zablokowano Starter Pack ({len(approved_codes)} filmow): {lock_p}")
+        print(f"[ETAP 1 DOMKNIETY] Wygenerowano Lektora WAV w {vo_dir} ({len(approved_codes)} filmow).")
     else:
-        print(f"[OK] Pobrano {len(approved_codes)} zatwierdzonych skryptow do {approved_out_p}")
+        print(f"[OK] Pobrano {len(approved_codes)} zatwierdzonych skryptow (razem w paczce: {len(scripts_map)}) do {approved_out_p}")
     return 0
 
 

@@ -1,22 +1,42 @@
 #!/usr/bin/env python3
-"""Wbudowany panel recenzji wideo a'la Frame.io dla podgladow 50/50 index.html (zero oplat, dziala lokalnie na file:// i http://).
+"""Wbudowany panel recenzji wideo a'la Frame.io dla podgladow 50/50 index.html (V11.8 Hardened po Audycie 500).
 
-Funkcje w kazdym podgladzie HTML:
-1. Zatwierdz / Do poprawki / Odrzuc na kazdej karcie filmu (trwaly zapis w localStorage odizolowany per folder paczki i wersja ?v= pliku MP4).
-2. Lapanie dokladnej sekundy lub przedzialu Od-Do jednym kliknieciem (auto-pauza przy wpisywaniu uwagi) + klikalne pinezki przewijajace oba wideo 50/50.
-3. Gorny pasek paczki: licznik statusow, filtr widoku, 1-klik kopiowanie gotowej komendy poprawek dla Claude'a / Antigravity (tylko sekundy, zero `usun wzorzec`) oraz 1-klik kopiowanie listy zatwierdzonych reklam do wgrania na Mete (wylaczone).
+Zabezpieczenia z Podwojnego Audytu 500:
+1. Lokalny token bezpieczenstwa (`review_hub_token.txt`) wstrzykiwany do HTML (obce strony w Chrome nie maja dostepu do 127.0.0.1:8799).
+2. Per-item delta sync (`mode: "delta"`, `delta_code`) + `init_merge` na starcie i `visibilitychange`/`storage` - starsza otwarta karta
+   w Chrome nigdy nie nadpisze pusta tablica uwag dodanych w innych filmach!
+3. Ochrona zatwierdzen: zmiana `?v=<mtime>` resetuje tylko `fx` (`Do poprawki`), a ZACHOWUJE `ok` (`Zatwierdzone - NIE RUSZAC`).
+4. Limit `prev_pins <= 20` i brak `keepalive: true` na zwyklych zapisach (brak limitu 64 KB w Chrome + automatyczny retry).
 """
+import json as _json
+import secrets
 import sys
 from pathlib import Path
 
 MARKER_START = "<!-- AGY_FRAMEIO_REVIEW_START -->"
 MARKER_END = "<!-- AGY_FRAMEIO_REVIEW_END -->"
+TOKEN_FILE = Path.home() / ".local/share/video_engine_v10/review_hub_token.txt"
+
+
+def _load_or_create_token() -> str:
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if TOKEN_FILE.is_file():
+        t = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if len(t) >= 32:
+            return t
+    t = secrets.token_hex(24)
+    TOKEN_FILE.write_text(t + "\n", encoding="utf-8")
+    TOKEN_FILE.chmod(0o600)
+    return t
+
 
 REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
 <style>
-.agy-rv-top{position:sticky;top:0;z-index:999;background:rgba(13,17,23,.96);backdrop-filter:blur(8px);border-bottom:1px solid #30363d;padding:10px 14px;margin:0 auto 16px;max-width:1150px;border-radius:0 0 12px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;color:#e6edf3}
-.agy-rv-stat{font-weight:700;margin-right:6px;font-variant-numeric:tabular-nums}
+.agy-rv-top{position:sticky;top:0;z-index:999;background:rgba(13,17,23,.96);backdrop-filter:blur(8px);border-bottom:1px solid #30363d;padding:10px 14px;margin:0 auto 16px;max-width:1180px;border-radius:0 0 12px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;color:#e6edf3}
+.agy-rv-stat{font-weight:700;margin-right:4px;font-variant-numeric:tabular-nums}
 .agy-rv-stat .ok{color:#3fb950}.agy-rv-stat .fx{color:#d29922}.agy-rv-stat .rj{color:#f85149}
+.agy-rv-sync{font-size:11.5px;padding:3px 8px;border-radius:999px;background:#16291d;color:#3fb950;border:1px solid #2ea043;font-weight:600}
+.agy-rv-sync.off{background:#2d1f14;color:#d29922;border-color:#9e6a03}
 .agy-rv-top button,.agy-rv-box button{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:7px;padding:6px 10px;font-size:12.5px;font-weight:600;cursor:pointer}
 .agy-rv-top button:hover,.agy-rv-box button:hover{filter:brightness(1.12)}
 .agy-rv-top .b-fix{background:#9e6a03;border-color:#bb8009;color:#fff}
@@ -44,9 +64,16 @@ REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
 (function(){
  if(window.__AGY_FRAMEIO_INIT__)return;window.__AGY_FRAMEIO_INIT__=true;
  const FOLDER_ID=__AGY_FOLDER_ID__||((document.title||"")+"::"+location.host+location.pathname);
+ const HUB_TOKEN=__AGY_HUB_TOKEN__||"";
+ const HUB_URL="http://127.0.0.1:8799";
  const KEY="agy_rv_v2::"+FOLDER_ID;
  let DB={};try{DB=JSON.parse(localStorage.getItem(KEY)||"{}")}catch(e){DB={}}
- const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(DB))}catch(e){}};
+ const setSyncBadge=(ok,txt)=>{
+  const b=document.getElementById("agySyncBadge");
+  if(!b)return;
+  b.classList.toggle("off",!ok);
+  b.textContent=txt;
+ };
  const fmtS=t=>{const x=Math.max(0,Number(t)||0),m=Math.floor(x/60),s=(x-60*m).toFixed(1);return m+":"+(s<10?"0":"")+s};
  const parseS=v=>{const s=String(v||"").trim().replace(",",".");if(!s)return null;if(s.includes(":")){const p=s.split(":");return Math.max(0,(parseFloat(p[0])||0)*60+(parseFloat(p[1])||0))}const n=parseFloat(s);return isNaN(n)?null:Math.max(0,n)};
  const toast=msg=>{const el=document.getElementById("agyToast");if(!el)return;el.textContent=msg;el.style.display="block";clearTimeout(el._t);el._t=setTimeout(()=>{el.style.display="none"},2600)};
@@ -59,6 +86,7 @@ REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
  topBar.className="agy-rv-top";
  topBar.innerHTML=`
   <span class="agy-rv-stat" id="agyStat"></span>
+  <span class="agy-rv-sync" id="agySyncBadge" title="Kazda uwaga od razu zapisuje sie na dysku dla Claude i Gemini">Pamiec AI: laczenie...</span>
   <button type="button" class="flt on" data-f="all">Wszystkie</button>
   <button type="button" class="flt" data-f="fx">Do poprawki</button>
   <button type="button" class="flt" data-f="ok">Zatwierdzone</button>
@@ -70,6 +98,70 @@ REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
 
  let curFilter="all";
  const items=[];
+ let oldV1={};try{oldV1=JSON.parse(localStorage.getItem("agy_rv_v1::/index.html")||"{}")}catch(e){oldV1={}}
+
+ const applyServerSnapshot=(svItems)=>{
+  if(!svItems||typeof svItems!=="object")return;
+  let changed=false;
+  items.forEach(it=>{
+   const sv=svItems[it.code];
+   if(!sv||typeof sv!=="object")return;
+   const cur=DB[it.code]||{};
+   const svVer=sv.ver||"";
+   if(!it.ver||!svVer||svVer===it.ver){
+    if(JSON.stringify(cur.pins||[])!==JSON.stringify(sv.pins||[])||(cur.status||"")!==(sv.status||"")){
+     DB[it.code]={...cur,...sv,ver:it.ver||svVer,prev_pins:(sv.prev_pins||cur.prev_pins||[]).slice(-20)};
+     changed=true;
+    }
+   }else if(sv.status==="ok"&&cur.status!=="fx"){
+    DB[it.code]={...cur,status:"ok",approved_ver:sv.approved_ver||svVer};
+    changed=true;
+   }
+  });
+  if(changed){
+   try{localStorage.setItem(KEY,JSON.stringify(DB))}catch(e){}
+   refreshTop();
+  }
+ };
+
+ const syncWithHub=(mode,deltaCode,explicitClear,attempt)=>{
+  const tryNum=attempt||0;
+  const sendItems=(mode==="delta"&&deltaCode&&DB[deltaCode])?{[deltaCode]:DB[deltaCode]}:DB;
+  const body=JSON.stringify({
+   token:HUB_TOKEN,
+   folder:FOLDER_ID,
+   url:location.href,
+   mode:mode||"delta",
+   delta_code:deltaCode||"",
+   explicit_clear:!!explicitClear,
+   items:sendItems
+  });
+  fetch(HUB_URL+"/__agy_save_review",{method:"POST",headers:{"Content-Type":"application/json","X-AGY-Token":HUB_TOKEN},body})
+   .then(r=>r.ok?r.json():Promise.reject(r.status))
+   .then(d=>{
+    if(d&&d.ok){
+     if(d.items)applyServerSnapshot(d.items);
+     setSyncBadge(true,"Zapisano w pamieci Claude/Gemini");
+    }else{
+     throw new Error("not ok");
+    }
+   })
+   .catch(()=>{
+    if(tryNum<2){
+     setTimeout(()=>syncWithHub(mode,deltaCode,explicitClear,tryNum+1),tryNum===0?450:1500);
+    }else{
+     setSyncBadge(false,"Zapis lokalny (hub offline)");
+    }
+   });
+ };
+
+ const saveDelta=(code,explicitClear)=>{
+  if(DB[code]&&Array.isArray(DB[code].prev_pins)&&DB[code].prev_pins.length>20){
+   DB[code].prev_pins=DB[code].prev_pins.slice(-20);
+  }
+  try{localStorage.setItem(KEY,JSON.stringify(DB))}catch(e){}
+  syncWithHub("delta",code,!!explicitClear,0);
+ };
 
  cards.forEach((c,idx)=>{
   const vids=[...c.querySelectorAll("video")];
@@ -82,11 +174,15 @@ REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
   const fileName=decodeURIComponent(srcRaw.split("/").pop()||("VID_"+(idx+1)+".mp4"));
   const hTxt=(c.querySelector("h2,h3")?.textContent||"").trim();
   const mCode=fileName.replace(/\.mp4$/i,"")||(hTxt.match(/\b([A-Z]{2,4}-\d{2,5})\b/)||[])[1]||("AD_"+(idx+1));
-  if(!DB[mCode])DB[mCode]={status:"",file:fileName,ver:vTag,pins:[]};
+  if(!DB[mCode])DB[mCode]={status:"",file:fileName,ver:vTag,pins:[],prev_pins:[]};
+  if(oldV1[mCode]&&(oldV1[mCode].pins||[]).length&&!(DB[mCode].prev_pins||[]).length&&!(DB[mCode].pins||[]).length){
+   DB[mCode].prev_pins=(oldV1[mCode].pins||[]).slice(-20);
+  }
   if(vTag&&DB[mCode].ver&&DB[mCode].ver!==vTag){
-   DB[mCode].prev_pins=DB[mCode].pins||[];
+   DB[mCode].prev_pins=[...(DB[mCode].prev_pins||[]),...(DB[mCode].pins||[])].slice(-20);
    DB[mCode].pins=[];
-   DB[mCode].status="";
+   // CRITICAL FIX (Audyt 500 #3): keep `ok` approval across ?v= refreshes; only clear `fx`!
+   if(DB[mCode].status==="fx")DB[mCode].status="";
   }
   DB[mCode].file=fileName;
   if(vTag)DB[mCode].ver=vTag;
@@ -135,7 +231,11 @@ REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
     row.innerHTML=`<button type="button" class="jump" title="Przewin do tej sekundy">&#9654; ${spanLbl}</button><span></span><button type="button" class="del" title="Usun uwage">&#10005;</button>`;
     row.querySelector("span").textContent=p.note;
     row.querySelector(".jump").onclick=()=>{rVid.pause();if(oVid)oVid.pause();seekBoth(p.t0)};
-    row.querySelector(".del").onclick=()=>{DB[mCode].pins.splice(pi,1);save();renderCard();refreshTop()};
+    row.querySelector(".del").onclick=()=>{
+     DB[mCode].pins.splice(pi,1);
+     if(!DB[mCode].pins.length&&DB[mCode].status==="fx")DB[mCode].status="";
+     saveDelta(mCode,true);renderCard();refreshTop();
+    };
     pinsEl.appendChild(row);
    });
    if(curFilter==="all")c.style.display="";
@@ -144,7 +244,7 @@ REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
 
   box.querySelectorAll("[data-st]").forEach(b=>b.onclick=()=>{
    DB[mCode].status=(DB[mCode].status===b.dataset.st)?"":b.dataset.st;
-   save();renderCard();refreshTop();
+   saveDelta(mCode,false);renderCard();refreshTop();
   });
   box.querySelector(".grab").onclick=()=>{
    rVid.pause();if(oVid)oVid.pause();
@@ -166,12 +266,12 @@ REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
    DB[mCode].pins.push({t0:Number(s0.toFixed(2)),t1:(s1!=null&&s1>s0)?Number(s1.toFixed(2)):null,note:txt});
    DB[mCode].status="fx";
    t0In.value="";t1In.value="";noteIn.value="";
-   save();renderCard();refreshTop();
+   saveDelta(mCode,false);renderCard();refreshTop();
   };
   box.querySelector(".add-pin").onclick=addPin;
   noteIn.addEventListener("keydown",ev=>{if(ev.key==="Enter"){ev.preventDefault();addPin()}});
 
-  items.push({code:mCode,file:fileName,render:renderCard});
+  items.push({code:mCode,file:fileName,ver:vTag,render:renderCard});
  });
 
  function refreshTop(){
@@ -214,31 +314,54 @@ REVIEW_SNIPPET = r"""<!-- AGY_FRAMEIO_REVIEW_START -->
   const skip=items.filter(it=>DB[it.code]?.status!=="ok").map(it=>it.code);
   let msg=`Wgraj na konto Meta jako WYLACZONE (PAUSED) zatwierdzone filmy (${okItems.length}/${items.length}): ${codes}`;
   if(skip.length)msg+=`\nPomin na razie: ${skip.join(", ")}`;
-  msg+=`\nFolder paczki: ${decodeURIComponent(location.pathname.replace(/\/[^/]*$/,""))}`;
+  msg+=`\nFolder paczki: ${FOLDER_ID}`;
   copyTxt(msg,`Skopiowano liste ${okItems.length} zatwierdzonych reklam!`);
  };
 
  document.getElementById("agyExportJson").onclick=()=>{
-  const out={folder:decodeURIComponent(location.pathname.replace(/\/[^/]*$/,"")),updated_at:new Date().toISOString(),items:DB};
+  const out={folder:FOLDER_ID,updated_at:new Date().toISOString(),items:DB};
   const blob=new Blob([JSON.stringify(out,null,2)],{type:"application/json"});
   const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="review_decisions.json";a.click();
  };
 
  document.getElementById("agyResetAll").onclick=()=>{
-  if(!confirm("Wyczyscic wszystkie zatwierdzenia i uwagi w tej karcie?"))return;
-  DB={};localStorage.removeItem(KEY);location.reload();
+  if(!confirm("Wyczyscic wszystkie zatwierdzenia i uwagi w tej karcie? (Historia lekcji na dysku pozostanie zachowana)"))return;
+  items.forEach(it=>{DB[it.code]={status:"",file:it.file,ver:it.ver,pins:[],prev_pins:(DB[it.code]?.prev_pins||[]).slice(-20)}});
+  try{localStorage.setItem(KEY,JSON.stringify(DB))}catch(e){}
+  syncWithHub("reset_card","",true,0);
+  refreshTop();
  };
 
+ // Keep duplicate open tabs in sync instantly via storage event + tab focus refresh
+ window.addEventListener("storage",ev=>{
+  if(ev.key===KEY&&ev.newValue){
+   try{DB=JSON.parse(ev.newValue);refreshTop()}catch(e){}
+  }
+ });
+ document.addEventListener("visibilitychange",()=>{
+  if(document.visibilityState==="visible"){
+   fetch(HUB_URL+"/__agy_get_review?token="+encodeURIComponent(HUB_TOKEN)+"&folder="+encodeURIComponent(FOLDER_ID)+"&url="+encodeURIComponent(location.href))
+    .then(r=>r.ok?r.json():null)
+    .then(d=>{if(d&&d.ok&&d.items)applyServerSnapshot(d.items)})
+    .catch(()=>{});
+  }
+ });
+
  refreshTop();
+ syncWithHub("init_merge","",false,0);
 })();
 </script>
 <!-- AGY_FRAMEIO_REVIEW_END -->"""
 
 
-def inject_into_html_text(html: str, folder_id: str = "") -> str:
-    import json as _json
+def inject_into_html_text(html: str, folder_id: str = "", hub_token: str = "") -> str:
     assert "\u2014" not in REVIEW_SNIPPET and "\u2013" not in REVIEW_SNIPPET
-    snippet = REVIEW_SNIPPET.replace("__AGY_FOLDER_ID__", _json.dumps(folder_id or ""))
+    tok = hub_token or _load_or_create_token()
+    snippet = (
+        REVIEW_SNIPPET
+        .replace("__AGY_FOLDER_ID__", _json.dumps(folder_id or ""))
+        .replace("__AGY_HUB_TOKEN__", _json.dumps(tok))
+    )
     if MARKER_START in html and MARKER_END in html:
         i0 = html.index(MARKER_START)
         i1 = html.index(MARKER_END) + len(MARKER_END)
@@ -250,7 +373,11 @@ def inject_into_html_text(html: str, folder_id: str = "") -> str:
 
 def inject_file(path: Path) -> None:
     raw = path.read_text(encoding="utf-8")
-    updated = inject_into_html_text(raw, folder_id=str(path.resolve().parent))
+    folder_root = path.resolve().parent
+    if folder_root.name.upper().startswith("01_GOTOWE"):
+        folder_root = folder_root.parent
+    updated = inject_into_html_text(raw, folder_id=str(folder_root))
+    updated = updated.replace("\u2014", "-").replace("\u2013", "-")
     assert "\u2014" not in updated and "\u2013" not in updated, f"Long dash in {path}"
     path.write_text(updated, encoding="utf-8")
 
@@ -260,4 +387,4 @@ if __name__ == "__main__":
         p = Path(arg)
         if p.is_file():
             inject_file(p)
-            print(f"[OK] Wstrzyknieto panel recenzji Frame.io do {p}")
+            print(f"[OK] Wstrzyknieto zabezpieczony panel recenzji Frame.io V11.8 do {p}")
